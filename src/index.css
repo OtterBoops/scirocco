@@ -1,0 +1,22 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #0d1117;
+  --color-panel: #131922;
+  --color-card: #1a2230;
+  --color-line: #1f2937;
+  --color-line-soft: #18202b;
+  --color-text: #e6edf5;
+  --color-muted: #93a4b8;
+  --color-dim: #64748b;
+  --color-accent: #38bdf8;
+  --color-accent-soft: #7dd3fc;
+  --color-ok: #10b981;
+  --color-warn: #f59e0b;
+  --color-bad: #f43f5e;
+
+  --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", "Cascadia Mono", ui-monospace, monospace;
+
+  --radius-pill: 999px;
+}

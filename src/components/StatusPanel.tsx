@@ -1,0 +1,380 @@
+import { useEffect, useState } from 'preact/hooks'
+import { CountryFlag } from './CountryFlag'
+import { TemplatePicker } from './TemplatePicker'
+import { ThroughputChart } from './ThroughputChart'
+import { format_bytes, format_rate, format_uptime } from '../lib/lookup'
+import type { StatusPanelProps, TunnelState } from '../lib/types'
+
+const ZOOMS = [0.85, 0.9, 1, 1.1, 1.25]
+
+const file_name = (path: string | null | undefined) => {
+  if (!path) return null
+  const parts = path.split(/[\\/]/)
+  return parts[parts.length - 1] || path
+}
+
+const pill_tone: Record<TunnelState, string> = {
+  disconnected: 'bg-white/[0.06] text-muted',
+  connecting: 'bg-warn/15 text-warn',
+  disconnecting: 'bg-warn/15 text-warn',
+  connected: 'bg-ok/15 text-ok',
+  error: 'bg-bad/15 text-bad',
+}
+
+const pill_text: Record<TunnelState, string> = {
+  disconnected: 'Idle',
+  connecting: 'Connecting',
+  disconnecting: 'Stopping',
+  connected: 'Connected',
+  error: 'Error',
+}
+
+const Toggle = ({
+  label,
+  hint,
+  checked,
+  on_change,
+  first,
+}: {
+  label: string
+  hint: string
+  checked: boolean
+  on_change: (value: boolean) => void
+  first?: boolean
+}) => (
+  <div class={`flex items-center justify-between gap-4 py-2.5 ${first ? '' : 'border-t border-white/[0.06]'}`}>
+    <div class="min-w-0">
+      <div class="text-[13px] text-text">{label}</div>
+      <div class="text-[11px] text-dim">{hint}</div>
+    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={() => on_change(!checked)}
+      class={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
+        checked ? 'bg-accent' : 'bg-white/[0.12]'
+      }`}
+    >
+      <span
+        class={`absolute left-0 top-0.5 h-4 w-4 rounded-full bg-white transition-transform ${
+          checked ? 'translate-x-[18px]' : 'translate-x-0.5'
+        }`}
+      />
+    </button>
+  </div>
+)
+
+const SettingsView = (props: StatusPanelProps) => {
+  const {
+    settings,
+    env,
+    busy,
+    on_pick,
+    on_apply,
+    on_enable_service,
+    on_zoom,
+    on_autostart,
+    on_launch_prefs,
+    on_check_updates,
+    update_info,
+    checking_update,
+  } = props
+  const needs_service = env !== null && env.wireguard_exe !== null && !env.service_running && !env.elevated
+  const current_zoom = settings?.zoom ?? 1
+
+  return (
+    <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
+      <div>
+        <h1 class="text-[15px] font-semibold tracking-tight text-text">Settings</h1>
+        <p class="mt-0.5 text-[11px] text-dim">WireGuard template, background service and display.</p>
+      </div>
+
+      <TemplatePicker settings={settings} busy={busy} on_pick={on_pick} on_apply={on_apply} />
+
+      <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
+        <div class="flex items-center justify-between gap-3">
+          <div class="text-[15px] font-semibold text-text">UI zoom</div>
+          <span class="font-mono text-[11px] tabular-nums text-muted">{Math.round(current_zoom * 100)}%</span>
+        </div>
+        <div class="mt-3 flex gap-1 rounded-lg border border-white/[0.07] bg-ink/50 p-1">
+          {ZOOMS.map((factor) => {
+            const active = Math.abs(factor - current_zoom) < 0.001
+            return (
+              <button
+                key={factor}
+                type="button"
+                onClick={() => on_zoom(factor)}
+                aria-pressed={active}
+                class={`flex-1 rounded-md py-1 text-[11px] font-medium tabular-nums transition-colors ${
+                  active ? 'bg-accent text-[#06222e]' : 'text-dim hover:text-text'
+                }`}
+              >
+                {Math.round(factor * 100)}%
+              </button>
+            )
+          })}
+        </div>
+        <p class="mt-2 text-[11px] text-dim">Ctrl+= to zoom in, Ctrl+- out, Ctrl+0 to reset.</p>
+      </section>
+
+      <section class="rounded-2xl border border-white/[0.07] bg-card px-5 py-4">
+        <div class="text-[15px] font-semibold text-text">Startup</div>
+        <div class="mt-1">
+          <Toggle
+            first
+            label="Launch on login"
+            hint="Start Scirocco when you sign in to Windows."
+            checked={settings?.autostart ?? false}
+            on_change={on_autostart}
+          />
+          <Toggle
+            label="Start minimized to tray"
+            hint="Open straight into the tray without showing the window."
+            checked={settings?.start_minimized ?? false}
+            on_change={(value) => on_launch_prefs(value, settings?.auto_connect ?? false)}
+          />
+          <Toggle
+            label="Auto-connect on launch"
+            hint={
+              settings?.last_target
+                ? `Reconnect to ${settings.last_target.label} when Scirocco starts.`
+                : 'Reconnect to the last server when Scirocco starts.'
+            }
+            checked={settings?.auto_connect ?? false}
+            on_change={(value) => on_launch_prefs(settings?.start_minimized ?? false, value)}
+          />
+        </div>
+      </section>
+
+      <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
+        <div class="flex items-center justify-between gap-3">
+          <div class="text-[15px] font-semibold text-text">Updates</div>
+          <span class="font-mono text-[11px] tabular-nums text-dim">v{__APP_VERSION__}</span>
+        </div>
+        <p class={`mt-1 text-[11px] ${update_info?.error ? 'text-warn' : 'text-dim'}`}>
+          {update_info === null
+            ? 'Updates ship through GitHub releases.'
+            : update_info.error
+              ? `Could not check: ${update_info.error}`
+              : update_info.available
+                ? `Version ${update_info.version} is available.`
+                : 'Scirocco is up to date.'}
+        </p>
+        <button
+          type="button"
+          onClick={on_check_updates}
+          disabled={checking_update}
+          class="mt-3 rounded-lg border border-white/[0.09] bg-white/[0.04] px-3 py-1.5 text-[13px] font-medium text-text transition-colors hover:bg-white/[0.08] disabled:opacity-50"
+        >
+          {checking_update ? 'Checking…' : 'Check for updates'}
+        </button>
+      </section>
+
+      <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
+        <div class="flex items-center justify-between gap-3">
+          <div class="text-[15px] font-semibold text-text">Background service</div>
+          <span
+            class={`shrink-0 rounded-pill px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.1em] ${
+              env?.service_running ? 'bg-ok/15 text-ok' : 'bg-warn/15 text-warn'
+            }`}
+          >
+            {env?.service_running ? 'Running' : 'Stopped'}
+          </span>
+        </div>
+        <p class="mt-1 text-[11px] leading-relaxed text-dim">
+          {env === null
+            ? 'Checking…'
+            : env.service_running
+              ? 'SciroccoService is running — connects never prompt for UAC.'
+              : env.elevated
+                ? 'Not registered, but this app is elevated so it can drive WireGuard directly.'
+                : 'Not registered. One UAC prompt installs it for good.'}
+        </p>
+
+        {needs_service && (
+          <button
+            type="button"
+            onClick={on_enable_service}
+            disabled={busy}
+            class="mt-3 w-full rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] font-medium text-warn transition-colors hover:bg-warn/20 disabled:opacity-50"
+          >
+            Enable background service (one-time UAC)
+          </button>
+        )}
+
+        <dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-1.5 border-t border-white/[0.06] pt-3 text-[11px] sm:grid-cols-2">
+          <div class="flex justify-between gap-3">
+            <dt class="text-dim">WireGuard</dt>
+            <dd class="truncate font-mono text-muted">{file_name(env?.wireguard_exe) ?? 'not found'}</dd>
+          </div>
+          <div class="flex justify-between gap-3">
+            <dt class="text-dim">wg.exe</dt>
+            <dd class="truncate font-mono text-muted">{file_name(env?.wg_exe) ?? 'not found'}</dd>
+          </div>
+          <div class="flex justify-between gap-3">
+            <dt class="text-dim">Elevated</dt>
+            <dd class="font-mono text-muted">{env?.elevated ? 'yes' : 'no'}</dd>
+          </div>
+          <div class="flex justify-between gap-3">
+            <dt class="text-dim">Tunnel</dt>
+            <dd class="font-mono text-muted">scirocco</dd>
+          </div>
+        </dl>
+      </section>
+    </div>
+  )
+}
+
+export const StatusPanel = (props: StatusPanelProps) => {
+  const { tab, snapshot, target, env, settings, country, samples, busy, on_connect, on_disconnect } = props
+  const [now, set_now] = useState(() => Date.now())
+  const [started_at, set_started_at] = useState<number | null>(null)
+
+  const connected = snapshot.state === 'connected'
+  const engaged = connected || snapshot.state === 'connecting' || snapshot.state === 'disconnecting'
+
+  useEffect(() => {
+    if (connected) set_started_at((current) => current ?? Date.now())
+    else set_started_at(null)
+  }, [connected])
+
+  useEffect(() => {
+    const id = window.setInterval(() => set_now(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+
+  if (tab === 'settings') return <SettingsView {...props} />
+
+  const latest = samples.length > 0 ? samples[samples.length - 1] : { down: 0, up: 0 }
+  const uptime = started_at === null ? '00:00:00' : format_uptime((now - started_at) / 1000)
+
+  const title = connected
+    ? (snapshot.server_label ?? snapshot.location ?? 'Protected')
+    : snapshot.state === 'connecting'
+      ? 'Connecting…'
+      : snapshot.state === 'disconnecting'
+        ? 'Disconnecting…'
+        : snapshot.state === 'error'
+          ? 'Connection failed'
+          : (target?.label ?? 'Not connected')
+
+  const subtitle = connected
+    ? (snapshot.location ?? 'Tunnel is up')
+    : snapshot.state === 'error'
+      ? (snapshot.error ?? 'See Settings for details')
+      : target
+        ? target.region
+        : 'Choose a location, or use Fastest server'
+
+  const cta_label = busy
+    ? 'Working…'
+    : snapshot.state === 'disconnecting'
+      ? 'Stopping…'
+      : engaged
+        ? 'Disconnect'
+        : 'Connect'
+
+  const endpoint = snapshot.endpoint ?? target?.endpoint ?? '—'
+  const needs_template = settings !== null && !settings.template_exists
+  const needs_service = env !== null && env.wireguard_exe !== null && !env.service_running && !env.elevated
+  const missing_wireguard = env !== null && env.wireguard_exe === null
+
+  return (
+    <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
+      {missing_wireguard && (
+        <div class="rounded-xl border border-bad/30 bg-bad/10 px-3.5 py-2 text-[11px] text-bad">
+          WireGuard is not installed. Install it, or drop wireguard.exe next to the app.
+        </div>
+      )}
+
+      <section class="flex items-center gap-3.5 rounded-2xl border border-white/[0.07] bg-card px-5 py-3.5">
+        <span
+          class={`flex shrink-0 items-center gap-1.5 rounded-pill px-2 py-1 text-[11px] font-medium ${pill_tone[snapshot.state]}`}
+        >
+          <span class="h-1.5 w-1.5 rounded-full bg-current" />
+          {pill_text[snapshot.state]}
+        </span>
+
+        {country !== null && <CountryFlag code={country} size={20} class="ring-white/15" />}
+
+        <div class="min-w-0 flex-1">
+          <div class="truncate text-[20px] font-semibold leading-tight tracking-tight text-text">{title}</div>
+          <div
+            class={`truncate text-[11px] ${snapshot.state === 'error' ? 'text-bad/90' : 'text-muted'}`}
+          >
+            {subtitle}
+          </div>
+        </div>
+
+        <div class="shrink-0 text-right">
+          <div class="font-mono text-[20px] leading-none tabular-nums text-text">{uptime}</div>
+          <div class="mt-1 text-[10px] uppercase tracking-[0.16em] text-dim">Session</div>
+        </div>
+
+        <button
+          type="button"
+          onClick={engaged ? on_disconnect : on_connect}
+          disabled={busy}
+          class={`shrink-0 rounded-lg px-4 py-2 text-[13px] font-semibold transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-50 ${
+            engaged
+              ? 'border border-white/[0.09] bg-white/[0.04] text-text hover:bg-white/[0.07]'
+              : 'bg-accent text-[#06222e] shadow-[0_8px_24px_-10px_rgba(56,189,248,0.7)] hover:bg-accent-soft'
+          }`}
+        >
+          {cta_label}
+        </button>
+      </section>
+
+      {(needs_template || needs_service) && (
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-warn/25 bg-warn/[0.07] px-3.5 py-2">
+          <span class="text-[11px] text-warn">
+            {needs_template ? 'No WireGuard template selected.' : 'Background service is not running.'}
+          </span>
+          <span class="text-[11px] text-warn/70">
+            {needs_template ? 'Open Settings (Ctrl+3) to pick a .conf.' : 'Enable it in Settings (Ctrl+3).'}
+          </span>
+        </div>
+      )}
+
+      <section class="flex min-h-[180px] flex-1 flex-col rounded-2xl border border-white/[0.07] bg-card px-5 pb-3 pt-3.5">
+        <div class="flex items-baseline justify-between gap-3">
+          <span class="text-[11px] font-semibold uppercase tracking-[0.14em] text-dim">Throughput</span>
+          <span class="flex items-baseline gap-4 font-mono text-[13px] tabular-nums">
+            <span class="text-accent">↓ {format_rate(latest.down)}</span>
+            <span class="text-ok">↑ {format_rate(latest.up)}</span>
+          </span>
+        </div>
+        <div class="mt-2.5 min-h-0 flex-1">
+          <ThroughputChart samples={samples} height="100%" class="h-full w-full" />
+        </div>
+        <div class="mt-2 flex items-baseline justify-between font-mono text-[11px] tabular-nums text-dim">
+          <span>total ↓ {format_bytes(snapshot.rx_bytes)}</span>
+          <span>total ↑ {format_bytes(snapshot.tx_bytes)}</span>
+        </div>
+      </section>
+
+      <div class="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+        <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
+          <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Public IP</div>
+          <div class="mt-1 truncate font-mono text-[13px] tabular-nums text-text">{snapshot.public_ip ?? '—'}</div>
+        </div>
+        <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
+          <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Protocol</div>
+          <div class="mt-1 truncate text-[13px] text-text">WireGuard · UDP 1637</div>
+        </div>
+        <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
+          <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Handshake</div>
+          <div class="mt-1 truncate font-mono text-[13px] tabular-nums text-text">
+            {snapshot.handshake_age_secs === null ? '—' : `${Math.floor(snapshot.handshake_age_secs)}s ago`}
+          </div>
+        </div>
+        <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
+          <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Endpoint</div>
+          <div class="mt-1 truncate font-mono text-[11px] tabular-nums text-text">{endpoint}</div>
+        </div>
+      </div>
+    </div>
+  )
+}

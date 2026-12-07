@@ -1,0 +1,811 @@
+mod airvpn;
+pub mod config;
+mod latency;
+mod model;
+mod tray;
+pub mod service;
+pub mod wireguard;
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::model::{EnvInfo, Preset, Server, Settings, Target, TunnelSnapshot};
+use crate::wireguard::{PeerStats, Tools};
+
+const NO_BACKEND: &str = "The background service is not running and this app is not elevated. \
+Enable the background service once (one-time UAC) to connect without further prompts.";
+
+#[derive(Debug, Clone, Default)]
+struct Runtime {
+    state: String,
+    endpoint: Option<String>,
+    server_label: Option<String>,
+    location: Option<String>,
+    public_ip: Option<String>,
+    error: Option<String>,
+    target: Option<Target>,
+    template: Option<String>,
+    generation: u64,
+}
+
+#[derive(Default)]
+pub struct ClientState {
+    runtime: Mutex<Runtime>,
+    transition: tokio::sync::Mutex<()>,
+}
+
+impl ClientState {
+    fn snapshot(&self) -> TunnelSnapshot {
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        TunnelSnapshot {
+            state: if rt.state.is_empty() {
+                "disconnected".into()
+            } else {
+                rt.state.clone()
+            },
+            endpoint: rt.endpoint.clone(),
+            server_label: rt.server_label.clone(),
+            location: rt.location.clone(),
+            public_ip: rt.public_ip.clone(),
+            handshake_age_secs: None,
+            rx_bytes: None,
+            tx_bytes: None,
+            error: rt.error.clone(),
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut Runtime)) {
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut rt);
+    }
+
+    fn next_generation(&self) -> u64 {
+        let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.generation = rt.generation.wrapping_add(1);
+        rt.generation
+    }
+
+    fn template_matches(&self, fingerprint: &str) -> bool {
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.template.as_deref() == Some(fingerprint)
+    }
+
+    pub(crate) fn last_target(&self) -> Option<Target> {
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.target.clone()
+    }
+}
+
+fn emit(app: &AppHandle, snapshot: &TunnelSnapshot) {
+    let _ = app.emit("tunnel://state", snapshot);
+    refresh_tray(app);
+}
+
+fn refresh_tray(app: &AppHandle) {
+    let snapshot = app.state::<ClientState>().snapshot();
+    if let Err(err) = tray::refresh(app, &snapshot.state, snapshot.server_label.as_deref()) {
+        eprintln!("tray refresh failed: {err}");
+    }
+}
+
+fn endpoint_of(endpoint: &str) -> String {
+    endpoint.trim().to_string()
+}
+
+fn tools(app: &AppHandle) -> Tools {
+    let root = app.path().resource_dir().ok();
+    Tools::resolve(root.as_deref())
+}
+
+fn install_tunnel(tools: &Tools, conf: &Path) -> Result<(), String> {
+    if service::ping() {
+        return service::call(&service::Request::Install {
+            conf: conf.display().to_string(),
+        })?
+        .into_result()
+        .map(|_| ());
+    }
+    if wireguard::is_elevated() {
+        return wireguard::install(tools, conf);
+    }
+    Err(NO_BACKEND.into())
+}
+
+fn uninstall_tunnel(tools: &Tools, name: &str) -> Result<(), String> {
+    if service::ping() {
+        return service::call(&service::Request::Uninstall {
+            name: name.to_string(),
+        })?
+        .into_result()
+        .map(|_| ());
+    }
+    if wireguard::is_elevated() {
+        return wireguard::uninstall(tools, name);
+    }
+    Err(NO_BACKEND.into())
+}
+
+fn set_endpoint_via(tools: &Tools, pubkey: &str, endpoint: &str) -> Result<(), String> {
+    if service::ping() {
+        return service::call(&service::Request::SetEndpoint {
+            name: config::TUNNEL_NAME.to_string(),
+            pubkey: pubkey.to_string(),
+            endpoint: endpoint.to_string(),
+        })?
+        .into_result()
+        .map(|_| ());
+    }
+    if wireguard::is_elevated() {
+        return wireguard::set_endpoint(tools, config::TUNNEL_NAME, pubkey, endpoint);
+    }
+    Err(NO_BACKEND.into())
+}
+
+fn spawn_ip_lookup(app: AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        let Some(ip) = airvpn::public_ip().await else {
+            return;
+        };
+        let state = app.state::<ClientState>();
+        let mut applied = false;
+        state.update(|rt| {
+            if rt.generation == generation && rt.state == "connected" {
+                rt.public_ip = Some(ip);
+                applied = true;
+            }
+        });
+        if applied {
+            emit(&app, &state.snapshot());
+        }
+    });
+}
+
+fn tunnel_stats(tools: &Tools, name: &str) -> Result<PeerStats, String> {
+    if service::ping() {
+        let response = service::call(&service::Request::Show {
+            name: name.to_string(),
+        })?;
+        return response
+            .into_result()?
+            .stats
+            .ok_or_else(|| "the service returned no stats".to_string());
+    }
+    wireguard::show(tools, name)
+}
+
+async fn connect_inner(
+    app: AppHandle,
+    endpoint: String,
+    label: String,
+    region: String,
+) -> TunnelSnapshot {
+    let endpoint = match config::validate_endpoint(&endpoint) {
+        Ok(value) => endpoint_of(&value),
+        Err(err) => return fail(&app, err),
+    };
+
+    let state = app.state::<ClientState>();
+    let _transition = state.transition.lock().await;
+    let generation = state.next_generation();
+
+    let (template_path, exists) = config::resolve_template(&app);
+    if !exists {
+        return fail(
+            &app,
+            format!("No WireGuard template at {template_path}. Select one first."),
+        );
+    }
+
+    let template = match config::read_template(&template_path) {
+        Ok(value) => value,
+        Err(err) => return fail(&app, err),
+    };
+
+    let fingerprint = config::fingerprint(&template_path, &template);
+    let peer_key = config::peer_public_key(&template);
+    let same_template = state.template_matches(&fingerprint);
+
+    state.update(|rt| {
+        rt.state = "connecting".into();
+        rt.error = None;
+        rt.endpoint = Some(endpoint.clone());
+        rt.server_label = Some(label.clone());
+        rt.location = Some(region.clone());
+        rt.public_ip = None;
+        rt.target = Some(Target {
+            endpoint: endpoint.clone(),
+            label,
+            region,
+        });
+    });
+    if let Some(target) = state.last_target() {
+        let _ = config::save_last_target(&app, Some(target));
+    }
+    emit(&app, &state.snapshot());
+
+    let conf = match config::write_runtime(&app, &template, &endpoint) {
+        Ok(path) => path,
+        Err(err) => return fail(&app, err),
+    };
+
+    let probe_worker = app.clone();
+    let alive = tauri::async_runtime::spawn_blocking(move || {
+        tunnel_stats(&tools(&probe_worker), config::TUNNEL_NAME).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    if alive && same_template {
+        if let Some(pubkey) = peer_key {
+            let swap_worker = app.clone();
+            let swap_endpoint = endpoint.clone();
+            let swapped = tauri::async_runtime::spawn_blocking(move || {
+                set_endpoint_via(&tools(&swap_worker), &pubkey, &swap_endpoint)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Tunnel worker failed: {e}")));
+
+            if swapped.is_ok() {
+                state.update(|rt| {
+                    rt.state = "connected".into();
+                    rt.error = None;
+                    rt.template = Some(fingerprint.clone());
+                });
+                let snapshot = state.snapshot();
+                emit(&app, &snapshot);
+                spawn_ip_lookup(app.clone(), generation);
+                return snapshot;
+            }
+        }
+    }
+
+    let worker = app.clone();
+    let installed = tauri::async_runtime::spawn_blocking(move || {
+        let tools = tools(&worker);
+        if tunnel_stats(&tools, config::TUNNEL_NAME).is_ok() {
+            uninstall_tunnel(&tools, config::TUNNEL_NAME)?;
+        }
+        install_tunnel(&tools, &conf)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Tunnel worker failed: {e}")));
+
+    if let Err(err) = installed {
+        return fail(&app, err);
+    }
+
+    let mut up = false;
+    for _ in 0..8 {
+        tokio_sleep(250).await;
+        let worker = app.clone();
+        if let Ok(Ok(_)) = tauri::async_runtime::spawn_blocking(move || {
+            tunnel_stats(&tools(&worker), config::TUNNEL_NAME)
+        })
+        .await
+        {
+            up = true;
+            break;
+        }
+    }
+
+    if !up {
+        return fail(
+            &app,
+            "The tunnel did not come up. Check the WireGuard service or the background service."
+                .into(),
+        );
+    }
+
+    state.update(|rt| {
+        rt.state = "connected".into();
+        rt.error = None;
+        rt.template = Some(fingerprint);
+    });
+    let snapshot = state.snapshot();
+    emit(&app, &snapshot);
+    spawn_ip_lookup(app.clone(), generation);
+
+    snapshot
+}
+
+async fn tokio_sleep(ms: u64) {
+    tauri::async_runtime::spawn_blocking(move || std::thread::sleep(Duration::from_millis(ms)))
+        .await
+        .ok();
+}
+
+fn fail(app: &AppHandle, message: String) -> TunnelSnapshot {
+    let state = app.state::<ClientState>();
+    state.update(|rt| {
+        rt.state = "error".into();
+        rt.error = Some(message);
+        rt.public_ip = None;
+    });
+    let snapshot = state.snapshot();
+    emit(app, &snapshot);
+    snapshot
+}
+
+async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
+    let state = app.state::<ClientState>();
+    let _transition = state.transition.lock().await;
+    state.next_generation();
+
+    state.update(|rt| {
+        rt.state = "disconnecting".into();
+        rt.error = None;
+    });
+    emit(&app, &state.snapshot());
+
+    let worker = app.clone();
+    let removed = tauri::async_runtime::spawn_blocking(move || {
+        uninstall_tunnel(&tools(&worker), config::TUNNEL_NAME)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Tunnel worker failed: {e}")));
+
+    match removed {
+        Ok(()) => {
+            state.update(|rt| {
+                rt.state = "disconnected".into();
+                rt.error = None;
+                rt.public_ip = None;
+                rt.endpoint = None;
+                rt.server_label = None;
+                rt.location = None;
+            });
+        }
+        Err(err) => {
+            state.update(|rt| {
+                rt.state = "disconnected".into();
+                rt.error = Some(err);
+                rt.public_ip = None;
+            });
+        }
+    }
+
+    let snapshot = state.snapshot();
+    emit(&app, &snapshot);
+    snapshot
+}
+
+async fn quick_connect_inner(app: AppHandle) -> TunnelSnapshot {
+    if let Ok(servers) = airvpn::fetch_servers().await {
+        let best = servers
+            .iter()
+            .filter(|s| s.health.eq_ignore_ascii_case("ok"))
+            .min_by_key(|s| s.currentload);
+
+        if let Some(server) = best {
+            let endpoint = format!("{}:1637", server.ip_v4_in3);
+            let label = server.public_name.clone();
+            let region = format!("{} · {}", server.country_name, server.location);
+            return connect_inner(app, endpoint, label, region).await;
+        }
+    }
+
+    let preset = config::presets(&app)
+        .into_iter()
+        .next()
+        .or_else(|| model::presets().into_iter().next())
+        .unwrap_or(Preset {
+            id: "ch".into(),
+            label: "Switzerland".into(),
+            region: "Zurich".into(),
+            endpoint: "ch3.vpn.airdns.org:1637".into(),
+        });
+
+    connect_inner(app, preset.endpoint, preset.label, preset.region).await
+}
+
+pub(crate) async fn connect_last_target(app: AppHandle) {
+    let remembered = app
+        .state::<ClientState>()
+        .last_target()
+        .or_else(|| config::last_target(&app));
+
+    let fallback = remembered.or_else(|| config::presets(&app).into_iter().next().map(Target::from));
+
+    match fallback {
+        Some(target) => {
+            let _ = connect_inner(app, target.endpoint, target.label, target.region).await;
+        }
+        None => {
+            let _ = quick_connect_inner(app).await;
+        }
+    }
+}
+
+#[tauri::command]
+async fn fetch_servers() -> Result<Vec<Server>, String> {
+    airvpn::fetch_servers().await
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> Settings {
+    let (template_path, template_exists) = config::resolve_template(&app);
+    Settings {
+        template_path,
+        template_exists,
+        tunnel_name: config::TUNNEL_NAME.into(),
+        presets: config::presets(&app),
+        zoom: config::zoom(&app),
+        last_target: config::last_target(&app),
+        start_minimized: config::start_minimized(&app),
+        auto_connect: config::auto_connect(&app),
+        autostart: autostart_enabled(&app),
+    }
+}
+
+#[tauri::command]
+fn set_template_path(app: AppHandle, path: String) -> Result<Settings, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Template path is empty".into());
+    }
+    let content = config::read_template(&trimmed)?;
+    config::rewrite_endpoint(&content, "127.0.0.1:1637")?;
+
+    let mut current = config::load(&app);
+    current.template_path = Some(trimmed);
+    config::save(&app, &current)?;
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
+fn add_preset(app: AppHandle, preset: Preset) -> Result<Settings, String> {
+    let mut list = config::presets(&app);
+    if let Some(pin) = config::sanitize_presets(vec![preset])?.into_iter().next() {
+        let exists = list
+            .iter()
+            .any(|p| p.endpoint.eq_ignore_ascii_case(&pin.endpoint));
+        if !exists {
+            list.push(pin);
+            config::save_presets(&app, list)?;
+            refresh_tray(&app);
+        }
+    }
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
+fn remove_preset(app: AppHandle, id: String) -> Result<Settings, String> {
+    let mut list = config::presets(&app);
+    let before = list.len();
+    list.retain(|preset| preset.id != id);
+    if list.len() != before {
+        config::save_presets(&app, list)?;
+        refresh_tray(&app);
+    }
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
+fn get_env(app: AppHandle) -> EnvInfo {
+    let tools = tools(&app);
+    EnvInfo {
+        wireguard_exe: tools.wireguard.map(|path| path.display().to_string()),
+        wg_exe: tools.wg.map(|path| path.display().to_string()),
+        elevated: wireguard::is_elevated(),
+        service_running: service::ping(),
+        default_template: config::default_template().display().to_string(),
+    }
+}
+
+fn autostart_enabled(app: &AppHandle) -> bool {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().unwrap_or(false)
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let manager = app.autolaunch();
+    if enabled {
+        manager
+            .enable()
+            .map_err(|e| format!("Could not add the login entry: {e}"))?;
+    } else {
+        manager
+            .disable()
+            .map_err(|e| format!("Could not remove the login entry: {e}"))?;
+    }
+    Ok(manager.is_enabled().unwrap_or(enabled))
+}
+
+#[tauri::command]
+fn set_launch_prefs(
+    app: AppHandle,
+    start_minimized: bool,
+    auto_connect: bool,
+) -> Result<Settings, String> {
+    config::save_launch_prefs(&app, start_minimized, auto_connect)?;
+    Ok(get_settings(app))
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct UpdateInfo {
+    pub available: bool,
+    pub version: Option<String>,
+    pub notes: Option<String>,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+async fn check_updates(app: AppHandle) -> UpdateInfo {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = match app.updater() {
+        Ok(updater) => updater,
+        Err(err) => {
+            return UpdateInfo {
+                error: Some(err.to_string()),
+                ..Default::default()
+            }
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => UpdateInfo {
+            available: true,
+            version: Some(update.version.clone()),
+            notes: update.body.clone(),
+            error: None,
+        },
+        Ok(None) => UpdateInfo::default(),
+        Err(err) => UpdateInfo {
+            error: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+#[tauri::command]
+async fn measure_latency(endpoints: Vec<String>) -> std::collections::HashMap<String, u32> {
+    tauri::async_runtime::spawn_blocking(move || latency::measure(&endpoints))
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn set_zoom(app: AppHandle, window: tauri::WebviewWindow, factor: f64) -> Result<f64, String> {
+    let clamped = config::clamp_zoom(factor);
+    window
+        .set_zoom(clamped)
+        .map_err(|e| format!("Could not change the zoom level: {e}"))?;
+    config::save_zoom(&app, clamped)
+}
+
+#[tauri::command]
+async fn install_service(app: AppHandle) -> Result<EnvInfo, String> {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .ok_or_else(|| "Could not locate the application directory.".to_string())?;
+
+    service::install_elevated(&dir)?;
+
+    for _ in 0..40 {
+        if service::ping() {
+            break;
+        }
+        tokio_sleep(250).await;
+    }
+
+    Ok(get_env(app))
+}
+
+#[tauri::command]
+async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
+    let state = app.state::<ClientState>();
+    let mut snapshot = state.snapshot();
+
+    let worker = app.clone();
+    let probe = tauri::async_runtime::spawn_blocking(move || {
+        tunnel_stats(&tools(&worker), config::TUNNEL_NAME)
+    })
+    .await
+    .unwrap_or_else(|_| Err("probe failed".into()));
+
+    match probe {
+        Ok(stats) => {
+            if matches!(snapshot.state.as_str(), "disconnected" | "error") {
+                state.update(|rt| {
+                    rt.state = "connected".into();
+                    rt.error = None;
+                });
+                snapshot.state = "connected".into();
+                snapshot.error = None;
+                refresh_tray(&app);
+            }
+            snapshot.handshake_age_secs = wireguard::handshake_age(&stats);
+            snapshot.rx_bytes = Some(stats.rx_bytes);
+            snapshot.tx_bytes = Some(stats.tx_bytes);
+        }
+        Err(_) => {
+            if snapshot.state == "connected" {
+                state.update(|rt| {
+                    rt.state = "disconnected".into();
+                    rt.public_ip = None;
+                });
+                snapshot.state = "disconnected".into();
+                snapshot.public_ip = None;
+                refresh_tray(&app);
+            }
+        }
+    }
+
+    snapshot
+}
+
+#[tauri::command]
+async fn connect(app: AppHandle, endpoint: String, label: String, region: String) -> TunnelSnapshot {
+    connect_inner(app, endpoint, label, region).await
+}
+
+#[tauri::command]
+async fn disconnect(app: AppHandle) -> TunnelSnapshot {
+    disconnect_inner(app).await
+}
+
+#[tauri::command]
+async fn quick_connect(app: AppHandle) -> TunnelSnapshot {
+    quick_connect_inner(app).await
+}
+
+pub(crate) async fn quit_inner(app: AppHandle) {
+    let state = app.state::<ClientState>().snapshot().state;
+    let worker = app.clone();
+    let active = matches!(state.as_str(), "connected" | "connecting")
+        || tauri::async_runtime::spawn_blocking(move || {
+            tunnel_stats(&tools(&worker), config::TUNNEL_NAME).is_ok()
+        })
+        .await
+        .unwrap_or(false);
+
+    if active {
+        let _ = disconnect_inner(app.clone()).await;
+    }
+    app.exit(0);
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle) {
+    quit_inner(app).await;
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(ClientState::default())
+        .invoke_handler(tauri::generate_handler![
+            fetch_servers,
+            get_settings,
+            set_template_path,
+            add_preset,
+            remove_preset,
+            get_env,
+            set_zoom,
+            set_autostart,
+            set_launch_prefs,
+            check_updates,
+            measure_latency,
+            install_service,
+            get_snapshot,
+            connect,
+            disconnect,
+            quick_connect,
+            quit_app
+        ])
+        .setup(|app| {
+            tray::init(app.handle())?;
+            refresh_tray(app.handle());
+
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_zoom(config::zoom(app.handle()));
+                if config::start_minimized(app.handle()) {
+                    let _ = window.hide();
+                }
+            }
+
+            if config::auto_connect(app.handle()) {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let target = config::last_target(&handle).or_else(|| {
+                        config::presets(&handle)
+                            .into_iter()
+                            .next()
+                            .map(Target::from)
+                    });
+                    if let Some(target) = target {
+                        let _ = connect_inner(handle, target.endpoint, target.label, target.region)
+                            .await;
+                    }
+                });
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Scirocco");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_transition_bumps_the_generation() {
+        let state = ClientState::default();
+        let first = state.next_generation();
+        let second = state.next_generation();
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert!(second > first);
+    }
+
+    #[test]
+    fn a_stale_generation_cannot_claim_the_connection() {
+        let state = ClientState::default();
+        let stale = state.next_generation();
+        let current = state.next_generation();
+        state.update(|rt| {
+            rt.state = "connected".into();
+        });
+
+        let mut stale_applied = false;
+        state.update(|rt| {
+            if rt.generation == stale && rt.state == "connected" {
+                rt.public_ip = Some("10.0.0.1".into());
+                stale_applied = true;
+            }
+        });
+        assert!(!stale_applied);
+        assert!(state.snapshot().public_ip.is_none());
+
+        state.update(|rt| {
+            if rt.generation == current && rt.state == "connected" {
+                rt.public_ip = Some("10.0.0.2".into());
+            }
+        });
+        assert_eq!(state.snapshot().public_ip.as_deref(), Some("10.0.0.2"));
+    }
+
+    #[test]
+    fn template_tracking_is_exact() {
+        let state = ClientState::default();
+        assert!(!state.template_matches("C:\\a.conf#1"));
+        state.update(|rt| rt.template = Some("C:\\a.conf#1".into()));
+        assert!(state.template_matches("C:\\a.conf#1"));
+        assert!(!state.template_matches("C:\\a.conf#2"));
+    }
+
+    #[test]
+    fn a_fresh_state_reports_disconnected() {
+        let state = ClientState::default();
+        assert_eq!(state.snapshot().state, "disconnected");
+        assert!(state.last_target().is_none());
+    }
+}

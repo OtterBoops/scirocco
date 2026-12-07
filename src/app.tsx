@@ -1,0 +1,395 @@
+import { listen } from '@tauri-apps/api/event'
+import { open } from '@tauri-apps/plugin-dialog'
+import { useEffect, useRef, useState } from 'preact/hooks'
+import { Rail } from './components/Rail'
+import { Sidebar } from './components/Sidebar'
+import { StatusPanel } from './components/StatusPanel'
+import type { ThroughputSample } from './components/ThroughputChart'
+import * as api from './lib/api'
+import { country_of_endpoint, load_of_endpoint } from './lib/lookup'
+import type { EnvInfo, Preset, Selection, Server, Settings, Tab, TunnelSnapshot, UpdateInfo } from './lib/types'
+
+const idle: TunnelSnapshot = {
+  state: 'disconnected',
+  endpoint: null,
+  server_label: null,
+  location: null,
+  public_ip: null,
+  handshake_age_secs: null,
+  rx_bytes: null,
+  tx_bytes: null,
+  error: null,
+}
+
+const MAX_SAMPLES = 60
+const ZOOM_STEPS = [0.85, 0.9, 1, 1.1, 1.25]
+
+export const App = () => {
+  const [servers, set_servers] = useState<Server[]>([])
+  const [loading, set_loading] = useState(true)
+  const [error, set_error] = useState<string | null>(null)
+  const [settings, set_settings] = useState<Settings | null>(null)
+  const [env, set_env] = useState<EnvInfo | null>(null)
+  const [snapshot, set_snapshot] = useState<TunnelSnapshot>(idle)
+  const [selection, set_selection] = useState<Selection | null>(null)
+  const [busy, set_busy] = useState(false)
+  const [tab, set_tab] = useState<Tab>('pinned')
+  const [rail_expanded, set_rail_expanded] = useState(false)
+  const [search_signal, set_search_signal] = useState(0)
+  const [samples, set_samples] = useState<ThroughputSample[]>([])
+  const [latency, set_latency] = useState<Record<string, number>>({})
+  const [update_info, set_update_info] = useState<UpdateInfo | null>(null)
+  const [checking_update, set_checking_update] = useState(false)
+
+  const last_bytes = useRef<{ rx: number; tx: number; at: number } | null>(null)
+
+  const refresh = async () => {
+    set_loading(true)
+    set_error(null)
+    try {
+      set_servers(await api.fetchServers())
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_loading(false)
+    }
+  }
+
+  useEffect(() => {
+    void refresh()
+    api.loadSettings().then(set_settings).catch((e) => set_error(String(e)))
+    api.loadEnv().then(set_env).catch(() => undefined)
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    const tick = async () => {
+      try {
+        const next = await api.snapshot()
+        if (alive) set_snapshot(next)
+      } catch {
+        return
+      }
+    }
+    void tick()
+    const id = window.setInterval(tick, 2000)
+    return () => {
+      alive = false
+      window.clearInterval(id)
+    }
+  }, [])
+
+  useEffect(() => {
+    let stop = () => undefined as void
+    void listen<TunnelSnapshot>('tunnel://state', (event) => set_snapshot(event.payload)).then(
+      (unlisten) => {
+        stop = unlisten
+      },
+    )
+    return () => stop()
+  }, [])
+
+  useEffect(() => {
+    if (snapshot.state !== 'connected' || snapshot.rx_bytes === null || snapshot.tx_bytes === null) {
+      last_bytes.current = null
+      return
+    }
+
+    const at = Date.now()
+    const previous = last_bytes.current
+    if (!previous) {
+      last_bytes.current = { rx: snapshot.rx_bytes, tx: snapshot.tx_bytes, at }
+      return
+    }
+
+    const seconds = (at - previous.at) / 1000
+    if (seconds < 1) return
+
+    last_bytes.current = { rx: snapshot.rx_bytes, tx: snapshot.tx_bytes, at }
+    const down = Math.max(0, (snapshot.rx_bytes - previous.rx) / seconds)
+    const up = Math.max(0, (snapshot.tx_bytes - previous.tx) / seconds)
+    set_samples((current: ThroughputSample[]) => [...current, { down, up }].slice(-MAX_SAMPLES))
+  }, [snapshot])
+
+  useEffect(() => {
+    if (snapshot.state === 'disconnected' || snapshot.state === 'error') set_samples([])
+  }, [snapshot.state])
+
+  const apply_zoom = async (factor: number) => {
+    try {
+      const applied = await api.setZoom(factor)
+      set_settings((current) => (current ? { ...current, zoom: applied } : current))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
+  const step_zoom = (direction: 1 | -1) => {
+    const current = settings?.zoom ?? 1
+    const next =
+      direction > 0
+        ? (ZOOM_STEPS.find((step) => step > current + 0.001) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1])
+        : ([...ZOOM_STEPS].reverse().find((step) => step < current - 0.001) ?? ZOOM_STEPS[0])
+    if (Math.abs(next - current) > 0.001) void apply_zoom(next)
+  }
+
+  useEffect(() => {
+    const on_key = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return
+      const key = event.key.toLowerCase()
+      if (key === '=' || key === '+') {
+        event.preventDefault()
+        step_zoom(1)
+        return
+      }
+      if (key === '-') {
+        event.preventDefault()
+        step_zoom(-1)
+        return
+      }
+      if (key === '0') {
+        event.preventDefault()
+        void apply_zoom(1)
+        return
+      }
+      if (key === 'b') {
+        event.preventDefault()
+        set_rail_expanded((expanded) => !expanded)
+        return
+      }
+      if (key === 'f') {
+        event.preventDefault()
+        set_tab('countries')
+        set_search_signal((value) => value + 1)
+      } else if (key === '1') {
+        event.preventDefault()
+        set_tab('pinned')
+      } else if (key === '2') {
+        event.preventDefault()
+        set_tab('countries')
+      } else if (key === '3') {
+        event.preventDefault()
+        set_tab('settings')
+      }
+    }
+    window.addEventListener('keydown', on_key)
+    return () => window.removeEventListener('keydown', on_key)
+  }, [settings?.zoom])
+
+  const run_connect = async (target: Selection) => {
+    set_selection(target)
+    set_busy(true)
+    try {
+      set_snapshot(await api.connect(target.endpoint, target.label, target.region))
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const quick_connect = async () => {
+    const best = servers
+      .filter((server) => server.health.toLowerCase() === 'ok')
+      .reduce<Server | null>(
+        (acc, server) => (acc === null || server.currentload < acc.currentload ? server : acc),
+        null,
+      )
+
+    if (best) {
+      await run_connect({
+        kind: 'server',
+        id: best.ip_v4_in3,
+        label: best.public_name,
+        region: `${best.country_name} · ${best.location}`,
+        endpoint: `${best.ip_v4_in3}:1637`,
+        load: best.currentload,
+      })
+      return
+    }
+
+    const fallback = settings?.presets[0]
+    if (fallback) {
+      await run_connect({
+        kind: 'preset',
+        id: fallback.id,
+        label: fallback.label,
+        region: fallback.region,
+        endpoint: fallback.endpoint,
+        load: null,
+      })
+    }
+  }
+
+  const run_disconnect = async () => {
+    set_busy(true)
+    try {
+      set_snapshot(await api.disconnect())
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const apply_template = async (path: string) => {
+    set_busy(true)
+    try {
+      set_settings(await api.applyTemplate(path))
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const pick_template = async () => {
+    const file = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'WireGuard config', extensions: ['conf'] }],
+    })
+    if (typeof file === 'string') await apply_template(file)
+  }
+
+  const pin = async (preset: Preset) => {
+    try {
+      set_settings(await api.addPreset(preset))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
+  const unpin = async (id: string) => {
+    try {
+      set_settings(await api.removePreset(id))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
+  const measure = async (endpoints: string[]) => {
+    if (endpoints.length === 0) return
+    try {
+      const measured = await api.measureLatency(endpoints)
+      set_latency((current: Record<string, number>) => ({ ...current, ...measured }))
+    } catch {
+      return
+    }
+  }
+
+  const toggle_autostart = async (enabled: boolean) => {
+    try {
+      const applied = await api.setAutostart(enabled)
+      set_settings((current) => (current ? { ...current, autostart: applied } : current))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
+  const set_launch_prefs = async (start_minimized: boolean, auto_connect: boolean) => {
+    try {
+      set_settings(await api.setLaunchPrefs(start_minimized, auto_connect))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
+  const check_updates = async () => {
+    set_checking_update(true)
+    try {
+      set_update_info(await api.checkUpdates())
+    } catch (e) {
+      set_update_info({ available: false, version: null, notes: null, error: String(e) })
+    } finally {
+      set_checking_update(false)
+    }
+  }
+
+  const enable_service = async () => {
+    set_busy(true)
+    try {
+      set_env(await api.installService())
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const active = selection ?? null
+  const endpoint = snapshot.endpoint ?? active?.endpoint ?? null
+  const country = country_of_endpoint(endpoint, servers)
+  const load = load_of_endpoint(endpoint, servers) ?? active?.load ?? null
+  const connected = snapshot.state === 'connected'
+
+  const wash = connected
+    ? 'radial-gradient(1200px 520px at 50% -10%, rgba(16,185,129,0.18), rgba(13,17,23,0) 70%)'
+    : 'radial-gradient(1200px 520px at 50% -10%, rgba(56,189,248,0.11), rgba(13,17,23,0) 70%)'
+
+  return (
+    <div class="relative flex h-screen w-screen overflow-hidden bg-ink font-sans text-text">
+      <div
+        class="pointer-events-none absolute inset-x-0 top-0 h-[560px] transition-all duration-700"
+        style={{ background: wash }}
+      />
+      <div class="relative flex h-full w-full gap-3 p-3">
+        <Rail
+          tab={tab}
+          expanded={rail_expanded}
+          on_tab={set_tab}
+          on_toggle_expand={() => set_rail_expanded((expanded) => !expanded)}
+          on_quit={() => void api.quitApp()}
+        />
+        <aside class="flex w-[340px] shrink-0 flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-panel shadow-[0_30px_70px_-40px_rgba(0,0,0,0.95)]">
+          <Sidebar
+            servers={servers}
+            loading={loading}
+            error={error}
+            presets={settings?.presets ?? []}
+            selection={active}
+            active_endpoint={endpoint}
+            env={env}
+            busy={busy}
+            tab={tab}
+            search_signal={search_signal}
+            on_quick_connect={() => void quick_connect()}
+            on_select={set_selection}
+            on_connect={(target) => void run_connect(target)}
+            on_refresh={() => void refresh()}
+            on_pin={(preset) => void pin(preset)}
+            on_unpin={(id) => void unpin(id)}
+            latency={latency}
+            on_measure_latency={(endpoints) => void measure(endpoints)}
+          />
+        </aside>
+        <section class="flex min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-panel shadow-[0_30px_70px_-40px_rgba(0,0,0,0.95)]">
+          <StatusPanel
+            tab={tab}
+            snapshot={snapshot}
+            target={active}
+            env={env}
+            settings={settings}
+            country={country}
+            load={load}
+            samples={samples}
+            busy={busy}
+            on_connect={() => (active ? void run_connect(active) : void quick_connect())}
+            on_disconnect={() => void run_disconnect()}
+            on_enable_service={() => void enable_service()}
+            on_pick={() => void pick_template()}
+            on_apply={(path) => void apply_template(path)}
+            on_zoom={(factor) => void apply_zoom(factor)}
+            on_autostart={(enabled) => void toggle_autostart(enabled)}
+            on_launch_prefs={(start_minimized, auto_connect) =>
+              void set_launch_prefs(start_minimized, auto_connect)
+            }
+            on_check_updates={() => void check_updates()}
+            update_info={update_info}
+            checking_update={checking_update}
+          />
+        </section>
+      </div>
+    </div>
+  )
+}

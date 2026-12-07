@@ -1,0 +1,22 @@
+import { invoke } from '@tauri-apps/api/core'
+import type { EnvInfo, Preset, Server, Settings, TunnelSnapshot, UpdateInfo } from './types'
+
+export const fetchServers = () => invoke<Server[]>('fetch_servers')
+export const loadSettings = () => invoke<Settings>('get_settings')
+export const applyTemplate = (path: string) => invoke<Settings>('set_template_path', { path })
+export const loadEnv = () => invoke<EnvInfo>('get_env')
+export const snapshot = () => invoke<TunnelSnapshot>('get_snapshot')
+export const connect = (endpoint: string, label: string, region: string) =>
+  invoke<TunnelSnapshot>('connect', { endpoint, label, region })
+export const disconnect = () => invoke<TunnelSnapshot>('disconnect')
+export const installService = () => invoke<EnvInfo>('install_service')
+export const addPreset = (preset: Preset) => invoke<Settings>('add_preset', { preset })
+export const removePreset = (id: string) => invoke<Settings>('remove_preset', { id })
+export const quitApp = () => invoke<void>('quit_app')
+export const setZoom = (factor: number) => invoke<number>('set_zoom', { factor })
+export const setAutostart = (enabled: boolean) => invoke<boolean>('set_autostart', { enabled })
+export const setLaunchPrefs = (start_minimized: boolean, auto_connect: boolean) =>
+  invoke<Settings>('set_launch_prefs', { startMinimized: start_minimized, autoConnect: auto_connect })
+export const checkUpdates = () => invoke<UpdateInfo>('check_updates')
+export const measureLatency = (endpoints: string[]) =>
+  invoke<Record<string, number>>('measure_latency', { endpoints })

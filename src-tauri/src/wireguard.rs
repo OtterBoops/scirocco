@@ -1,0 +1,355 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerStats {
+    pub handshake_epoch: Option<u64>,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Tools {
+    pub wireguard: Option<PathBuf>,
+    pub wg: Option<PathBuf>,
+    pub wg_quick: Option<PathBuf>,
+}
+
+impl Tools {
+    pub fn resolve(root: Option<&Path>) -> Self {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(root) = root {
+            roots.push(root.join("resources"));
+            roots.push(root.to_path_buf());
+        }
+        if cfg!(debug_assertions) {
+            roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
+        }
+
+        let wireguard =
+            first_existing(&roots, "wireguard.exe").or_else(|| program_files("wireguard.exe"));
+
+        let wg = wireguard
+            .as_deref()
+            .and_then(|host| host.parent().map(|dir| dir.join("wg.exe")))
+            .filter(|candidate| candidate.is_file())
+            .or_else(|| first_existing(&roots, "wg.exe"))
+            .or_else(|| program_files("wg.exe"));
+
+        let wg_quick = first_existing(&roots, "wg-quick").or_else(|| search_path("wg-quick"));
+
+        Self {
+            wireguard,
+            wg,
+            wg_quick,
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        if cfg!(windows) {
+            self.wireguard.is_some() && self.wg.is_some()
+        } else {
+            self.wg.is_some() && self.wg_quick.is_some()
+        }
+    }
+}
+
+pub fn first_existing(roots: &[PathBuf], binary: &str) -> Option<PathBuf> {
+    roots
+        .iter()
+        .map(|root| root.join(binary))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(not(windows))]
+fn program_files(binary: &str) -> Option<PathBuf> {
+    search_path(binary)
+}
+
+#[cfg(windows)]
+fn program_files(binary: &str) -> Option<PathBuf> {
+    for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(root) = std::env::var_os(key) {
+            let candidate = PathBuf::from(root).join("WireGuard").join(binary);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    search_path(binary)
+}
+
+fn search_path(binary: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(binary))
+        .find(|candidate| candidate.is_file())
+}
+
+fn command(exe: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn run(exe: &Path, args: &[&str]) -> Result<String, String> {
+    let output = command(exe)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Could not start {}: {e}", exe.display()))?;
+
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).to_string());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    Err(if detail.is_empty() {
+        format!("{} exited with {}", exe.display(), output.status)
+    } else {
+        detail
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
+    let wg_quick = tools
+        .wg_quick
+        .as_deref()
+        .ok_or_else(|| "wg-quick was not found on PATH — install wireguard-tools.".to_string())?;
+
+    let name = crate::config::TUNNEL_NAME;
+    let target = Path::new("/etc/wireguard").join(format!("{name}.conf"));
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(conf, &target).map_err(|e| format!("Could not stage the runtime config: {e}"))?;
+
+    run(wg_quick, &["up", name])
+        .map(|_| ())
+        .map_err(|e| format!("Could not bring {name} up: {e}"))
+}
+
+#[cfg(windows)]
+pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
+    let exe = tools.wireguard.as_deref().ok_or_else(|| {
+        "wireguard.exe was not found in resources/ or Program Files\\WireGuard.".to_string()
+    })?;
+
+    if !conf.is_file() {
+        return Err(format!("Runtime config missing at {}", conf.display()));
+    }
+
+    run(exe, &["/installtunnelservice", &conf.display().to_string()])
+        .map(|_| ())
+        .map_err(|e| format!("Could not install the tunnel service: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn uninstall(tools: &Tools, name: &str) -> Result<(), String> {
+    let wg_quick = tools
+        .wg_quick
+        .as_deref()
+        .ok_or_else(|| "wg-quick was not found on PATH — install wireguard-tools.".to_string())?;
+    run(wg_quick, &["down", name])
+        .map(|_| ())
+        .map_err(|e| format!("Could not bring {name} down: {e}"))
+}
+
+#[cfg(windows)]
+pub fn uninstall(tools: &Tools, name: &str) -> Result<(), String> {
+    let exe = tools.wireguard.as_deref().ok_or_else(|| {
+        "wireguard.exe was not found in resources/ or Program Files\\WireGuard.".to_string()
+    })?;
+    run(exe, &["/uninstalltunnelservice", name])
+        .map(|_| ())
+        .map_err(|e| format!("Could not remove the tunnel service: {e}"))
+}
+
+pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> Result<(), String> {
+    let exe = tools
+        .wg
+        .as_deref()
+        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
+
+    if name.trim().is_empty() || pubkey.trim().is_empty() || endpoint.trim().is_empty() {
+        return Err("set needs a tunnel name, a peer key and an endpoint".into());
+    }
+
+    run(
+        exe,
+        &["set", name.trim(), "peer", pubkey.trim(), "endpoint", endpoint.trim()],
+    )
+    .map(|_| ())
+    .map_err(|e| format!("Could not move the tunnel endpoint: {e}"))
+}
+
+pub fn show(tools: &Tools, name: &str) -> Result<PeerStats, String> {
+    let exe = tools
+        .wg
+        .as_deref()
+        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
+    let dump = run(exe, &["show", name, "dump"])?;
+    Ok(parse_dump(&dump))
+}
+
+pub fn parse_dump(dump: &str) -> PeerStats {
+    let mut stats = PeerStats::default();
+
+    for line in dump.lines().skip(1) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let handshake = fields[4].parse::<u64>().unwrap_or(0);
+        if handshake > stats.handshake_epoch.unwrap_or(0) {
+            stats.handshake_epoch = Some(handshake);
+        }
+        stats.rx_bytes += fields[5].parse::<u64>().unwrap_or(0);
+        stats.tx_bytes += fields[6].parse::<u64>().unwrap_or(0);
+    }
+
+    if stats.handshake_epoch == Some(0) {
+        stats.handshake_epoch = None;
+    }
+    stats
+}
+
+pub fn handshake_age(stats: &PeerStats) -> Option<u64> {
+    let epoch = stats.handshake_epoch?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(now.saturating_sub(epoch))
+}
+
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut size = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut size,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_the_first_root_that_holds_the_binary() {
+        let base = std::env::temp_dir().join(format!("scirocco-tools-{}", std::process::id()));
+        let empty = base.join("empty");
+        let staged = base.join("staged");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        std::fs::create_dir_all(staged.join("resources")).expect("mkdir");
+        std::fs::write(staged.join("resources").join("wireguard.exe"), b"stub").expect("write");
+
+        let roots = vec![empty.clone(), staged.join("resources")];
+        let found = first_existing(&roots, "wireguard.exe").expect("found");
+        assert_eq!(found, staged.join("resources").join("wireguard.exe"));
+        assert!(first_existing(&roots, "wg.exe").is_none());
+
+        let tools = Tools::resolve(Some(&staged));
+        assert_eq!(
+            tools.wireguard.as_deref(),
+            Some(staged.join("resources").join("wireguard.exe").as_path())
+        );
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn set_endpoint_refuses_without_wg() {
+        let tools = Tools::default();
+        let err = set_endpoint(&tools, "scirocco", "key", "1.2.3.4:1637").unwrap_err();
+        assert!(err.contains("wg.exe"), "{err}");
+    }
+
+    #[test]
+    fn set_endpoint_needs_every_argument() {
+        let tools = Tools {
+            wg: Some(PathBuf::from("wg.exe")),
+            ..Default::default()
+        };
+        assert!(set_endpoint(&tools, "", "key", "1.2.3.4:1637").is_err());
+        assert!(set_endpoint(&tools, "scirocco", "  ", "1.2.3.4:1637").is_err());
+        assert!(set_endpoint(&tools, "scirocco", "key", "").is_err());
+    }
+
+    #[test]
+    fn parses_a_peer_dump_and_sums_traffic() {
+        let dump = "priv\tpub\t51820\toff\n\
+                    peerA\tpsk\t1.2.3.4:1637\t0.0.0.0/0\t1700000000\t1024\t2048\t25\n\
+                    peerB\tpsk\t5.6.7.8:1637\t0.0.0.0/0\t1700000500\t512\t256\t25\n";
+        let stats = parse_dump(dump);
+        assert_eq!(stats.handshake_epoch, Some(1_700_000_500));
+        assert_eq!(stats.rx_bytes, 1536);
+        assert_eq!(stats.tx_bytes, 2304);
+    }
+
+    #[test]
+    fn a_zero_handshake_reads_as_never() {
+        let dump = "priv\tpub\t51820\toff\npeer\tpsk\t1.2.3.4:1637\t0.0.0.0/0\t0\t0\t0\t25\n";
+        let stats = parse_dump(dump);
+        assert_eq!(stats.handshake_epoch, None);
+        assert_eq!(stats.rx_bytes, 0);
+    }
+
+    #[test]
+    fn a_dump_with_no_peers_is_empty() {
+        let stats = parse_dump("priv\tpub\t51820\toff\n");
+        assert_eq!(stats, PeerStats::default());
+        assert_eq!(parse_dump(""), PeerStats::default());
+    }
+
+    #[test]
+    fn handshake_age_is_none_without_a_handshake() {
+        assert_eq!(handshake_age(&PeerStats::default()), None);
+        let recent = PeerStats {
+            handshake_epoch: Some(
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            ),
+            ..Default::default()
+        };
+        assert!(handshake_age(&recent).unwrap() < 5);
+    }
+}
