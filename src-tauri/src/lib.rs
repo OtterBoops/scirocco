@@ -207,21 +207,24 @@ async fn connect_inner(
     let _transition = state.transition.lock().await;
     let generation = state.next_generation();
 
-    let (template_path, exists) = config::resolve_template(&app);
-    if !exists {
-        return fail(
-            &app,
-            format!("No WireGuard template at {template_path}. Select one first."),
-        );
-    }
-
-    let template = match config::read_template(&template_path) {
-        Ok(value) => value,
-        Err(err) => return fail(&app, err),
+    let profile = match config::profile(&app) {
+        Some(profile) if profile.ready() => profile,
+        _ => {
+            return fail(
+                &app,
+                "No AirVPN credentials yet. Open Settings and import a .conf or paste your keys."
+                    .into(),
+            )
+        }
     };
 
-    let fingerprint = config::fingerprint(&template_path, &template);
-    let peer_key = config::peer_public_key(&template);
+    let fingerprint = config::fingerprint(&profile);
+    let peer_key = Some(
+        profile
+            .public_key
+            .clone()
+            .unwrap_or_else(|| crate::model::AIRVPN_PUBLIC_KEY.to_string()),
+    );
     let same_template = state.template_matches(&fingerprint);
 
     state.update(|rt| {
@@ -242,7 +245,7 @@ async fn connect_inner(
     }
     emit(&app, &state.snapshot());
 
-    let conf = match config::write_runtime(&app, &template, &endpoint) {
+    let conf = match config::write_runtime(&app, &profile, &endpoint) {
         Ok(path) => path,
         Err(err) => return fail(&app, err),
     };
@@ -443,10 +446,12 @@ async fn fetch_servers() -> Result<Vec<Server>, String> {
 
 #[tauri::command]
 fn get_settings(app: AppHandle) -> Settings {
-    let (template_path, template_exists) = config::resolve_template(&app);
+    let profile = config::profile(&app);
     Settings {
-        template_path,
-        template_exists,
+        has_private_key: profile.as_ref().map(|p| p.has_private_key()).unwrap_or(false),
+        has_preshared_key: profile.as_ref().map(|p| p.has_preshared_key()).unwrap_or(false),
+        address: profile.as_ref().map(|p| p.address.clone()).unwrap_or_default(),
+        profile_ready: profile.as_ref().map(|p| p.ready()).unwrap_or(false),
         tunnel_name: config::TUNNEL_NAME.into(),
         presets: config::presets(&app),
         zoom: config::zoom(&app),
@@ -458,17 +463,40 @@ fn get_settings(app: AppHandle) -> Settings {
 }
 
 #[tauri::command]
-fn set_template_path(app: AppHandle, path: String) -> Result<Settings, String> {
-    let trimmed = path.trim().to_string();
-    if trimmed.is_empty() {
-        return Err("Template path is empty".into());
-    }
-    let content = config::read_template(&trimmed)?;
-    config::rewrite_endpoint(&content, "127.0.0.1:1637")?;
+fn import_wg_conf(app: AppHandle, path: String) -> Result<Settings, String> {
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Could not read {path}: {e}"))?;
+    let profile = config::parse_conf(&text)?;
+    config::save_profile(&app, profile)?;
+    Ok(get_settings(app))
+}
 
-    let mut current = config::load(&app);
-    current.template_path = Some(trimmed);
-    config::save(&app, &current)?;
+#[tauri::command]
+fn save_wg_credentials(
+    app: AppHandle,
+    private_key: Option<String>,
+    preshared_key: Option<String>,
+    address: String,
+) -> Result<Settings, String> {
+    let address = address.trim().to_string();
+    if address.is_empty() || !address.contains('/') {
+        return Err("The assigned address must include a prefix length, e.g. 10.0.0.2/32".into());
+    }
+
+    let mut profile = config::profile(&app).unwrap_or_default();
+    if let Some(key) = private_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
+        profile.private_key = key;
+    }
+    if let Some(key) = preshared_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
+        profile.preshared_key = Some(key);
+    }
+    profile.address = address;
+
+    if !profile.has_private_key() {
+        return Err("A PrivateKey is required before Scirocco can connect.".into());
+    }
+
+    config::save_profile(&app, profile)?;
     Ok(get_settings(app))
 }
 
@@ -728,7 +756,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             fetch_servers,
             get_settings,
-            set_template_path,
+            import_wg_conf,
+            save_wg_credentials,
             add_preset,
             remove_preset,
             get_env,

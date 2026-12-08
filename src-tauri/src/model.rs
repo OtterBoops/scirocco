@@ -57,10 +57,47 @@ impl From<Preset> for Target {
     }
 }
 
+pub const AIRVPN_PUBLIC_KEY: &str = "PyLCXAQT8KkM4T+dUsOQfn+Ub3pGxfGlxkIApuig+hk=";
+pub const AIRVPN_DNS: &str = "10.128.0.1, fd7d:76ee:e68f:a993::1";
+pub const AIRVPN_MTU: u32 = 1320;
+pub const AIRVPN_ALLOWED_IPS: &str = "0.0.0.0/0, ::/0";
+pub const AIRVPN_KEEPALIVE: u32 = 15;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct WgProfile {
+    pub private_key: String,
+    #[serde(default)]
+    pub preshared_key: Option<String>,
+    pub address: String,
+    #[serde(default)]
+    pub public_key: Option<String>,
+    #[serde(default)]
+    pub dns: Option<String>,
+    #[serde(default)]
+    pub mtu: Option<u32>,
+    #[serde(default)]
+    pub keepalive: Option<u32>,
+}
+
+impl WgProfile {
+    pub fn has_private_key(&self) -> bool {
+        !self.private_key.trim().is_empty()
+    }
+
+    pub fn has_preshared_key(&self) -> bool {
+        self.preshared_key
+            .as_deref()
+            .map(|key| !key.trim().is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn ready(&self) -> bool {
+        self.has_private_key() && self.address.contains('/')
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Settings {
-    pub template_path: String,
-    pub template_exists: bool,
     pub tunnel_name: String,
     pub presets: Vec<Preset>,
     pub zoom: f64,
@@ -68,6 +105,10 @@ pub struct Settings {
     pub start_minimized: bool,
     pub auto_connect: bool,
     pub autostart: bool,
+    pub has_private_key: bool,
+    pub has_preshared_key: bool,
+    pub address: String,
+    pub profile_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

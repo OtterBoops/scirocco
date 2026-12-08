@@ -3,7 +3,12 @@ import type { EnvInfo, Preset, Server, Settings, TunnelSnapshot, UpdateInfo } fr
 
 export const fetchServers = () => invoke<Server[]>('fetch_servers')
 export const loadSettings = () => invoke<Settings>('get_settings')
-export const applyTemplate = (path: string) => invoke<Settings>('set_template_path', { path })
+export const importWgConf = (path: string) => invoke<Settings>('import_wg_conf', { path })
+export const saveWgCredentials = (
+  private_key: string | null,
+  preshared_key: string | null,
+  address: string,
+) => invoke<Settings>('save_wg_credentials', { privateKey: private_key, presharedKey: preshared_key, address })
 export const loadEnv = () => invoke<EnvInfo>('get_env')
 export const snapshot = () => invoke<TunnelSnapshot>('get_snapshot')
 export const connect = (endpoint: string, label: string, region: string) =>

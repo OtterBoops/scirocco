@@ -84,8 +84,8 @@ const SettingsView = (props: StatusPanelProps) => {
     settings,
     env,
     busy,
-    on_pick,
-    on_apply,
+    on_import,
+    on_save,
     on_enable_service,
     on_zoom,
     on_autostart,
@@ -102,10 +102,10 @@ const SettingsView = (props: StatusPanelProps) => {
     <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
       <div>
         <h1 class="text-[15px] font-semibold tracking-tight text-text">Settings</h1>
-        <p class="mt-0.5 text-[11px] text-dim">WireGuard template, background service and display.</p>
+        <p class="mt-0.5 text-[11px] text-dim">AirVPN credentials, background service and display.</p>
       </div>
 
-      <TemplatePicker settings={settings} busy={busy} on_pick={on_pick} on_apply={on_apply} />
+      <TemplatePicker settings={settings} busy={busy} on_import={on_import} on_save={on_save} />
 
       <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
         <div class="flex items-center justify-between gap-3">
@@ -315,7 +315,7 @@ export const StatusPanel = (props: StatusPanelProps) => {
         : 'Connect'
 
   const endpoint = snapshot.endpoint ?? target?.endpoint ?? '—'
-  const needs_template = settings !== null && !settings.template_exists
+  const needs_template = settings !== null && !settings.profile_ready
   const needs_service = env !== null && env.wireguard_exe !== null && !env.service_running && !env.elevated
   const missing_wireguard = env !== null && env.wireguard_exe === null
 
@@ -368,10 +368,10 @@ export const StatusPanel = (props: StatusPanelProps) => {
       {(needs_template || needs_service) && (
         <div class="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-warn/25 bg-warn/[0.07] px-3.5 py-2">
           <span class="text-[11px] text-warn">
-            {needs_template ? 'No WireGuard template selected.' : 'Background service is not running.'}
+            {needs_template ? 'No AirVPN credentials yet.' : 'Background service is not running.'}
           </span>
           <span class="text-[11px] text-warn/70">
-            {needs_template ? 'Open Settings (Ctrl+3) to pick a .conf.' : 'Enable it in Settings (Ctrl+3).'}
+            {needs_template ? 'Import a .conf in Settings (Ctrl+3).' : 'Enable it in Settings (Ctrl+3).'}
           </span>
         </div>
       )}

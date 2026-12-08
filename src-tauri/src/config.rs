@@ -1,9 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::model::{Preset, Target};
+use crate::model::{Preset, Target, WgProfile};
 
 pub const TUNNEL_NAME: &str = "scirocco";
 const DEFAULT_TEMPLATE_FILE: &str = "AirVPN_All-servers_UDP-1637-Entry3.conf";
@@ -16,6 +16,8 @@ pub struct Persisted {
     pub presets: Option<Vec<Preset>>,
     #[serde(default)]
     pub zoom: Option<f64>,
+    #[serde(default)]
+    pub profile: Option<WgProfile>,
     #[serde(default)]
     pub last_target: Option<Target>,
     #[serde(default)]
@@ -152,24 +154,36 @@ pub fn sanitize_presets(presets: Vec<Preset>) -> Result<Vec<Preset>, String> {
     Ok(out)
 }
 
-pub fn resolve_template(app: &AppHandle) -> (String, bool) {
-    let fallback = default_template();
-    let stored = load(app).template_path;
-
-    if let Some(path) = stored {
-        let exists = Path::new(&path).is_file();
-        if exists {
-            return (path, true);
-        }
-        if fallback.is_file() {
-            return (fallback.display().to_string(), true);
-        }
-        return (path, false);
+pub fn profile(app: &AppHandle) -> Option<WgProfile> {
+    let stored = load(app);
+    if let Some(profile) = stored.profile {
+        return Some(profile);
     }
 
-    let display = fallback.display().to_string();
-    let exists = fallback.is_file();
-    (display, exists)
+    let migrated = migrate_from_template(&stored)?;
+    let _ = save_profile(app, migrated.clone());
+    Some(migrated)
+}
+
+fn migrate_from_template(stored: &Persisted) -> Option<WgProfile> {
+    let path = stored
+        .template_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            let fallback = default_template();
+            fallback.is_file().then_some(fallback)
+        })?;
+
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_conf(&text).ok()
+}
+
+pub fn save_profile(app: &AppHandle, profile: WgProfile) -> Result<(), String> {
+    let mut current = load(app);
+    current.profile = Some(profile);
+    save(app, &current)
 }
 
 pub fn runtime_conf_path(app: &AppHandle) -> PathBuf {
@@ -181,57 +195,127 @@ pub fn runtime_conf_path(app: &AppHandle) -> PathBuf {
     dir.join(format!("{TUNNEL_NAME}.conf"))
 }
 
-pub fn read_template(path: &str) -> Result<String, String> {
-    if !Path::new(path).is_file() {
-        return Err(format!("Template not found at {path}"));
-    }
-    std::fs::read_to_string(path).map_err(|e| format!("Could not read the template: {e}"))
+fn field<'a>(value: &'a str, name: &str) -> Option<&'a str> {
+    value
+        .split_once('=')
+        .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+        .map(|(_, rest)| rest.trim())
+        .filter(|rest| !rest.is_empty())
 }
 
-pub fn rewrite_endpoint(template: &str, endpoint: &str) -> Result<String, String> {
-    let newline = if template.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = String::with_capacity(template.len() + endpoint.len());
+pub fn parse_conf(text: &str) -> Result<WgProfile, String> {
     let mut section = String::new();
-    let mut replaced = false;
+    let mut private_key = None;
+    let mut address = None;
+    let mut dns = None;
+    let mut mtu = None;
+    let mut public_key = None;
+    let mut preshared_key = None;
+    let mut keepalive = None;
 
-    for line in template.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for line in text.lines() {
         let trimmed = line.trim();
-
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             section = trimmed.to_ascii_lowercase();
-            out.push_str(line);
-            out.push_str(newline);
             continue;
         }
 
-        let is_endpoint = section == "[peer]"
-            && trimmed
-                .split_once('=')
-                .map(|(key, _)| key.trim().eq_ignore_ascii_case("endpoint"))
-                .unwrap_or(false);
-
-        if is_endpoint && !replaced {
-            out.push_str("Endpoint = ");
-            out.push_str(endpoint);
-            replaced = true;
-        } else {
-            out.push_str(line);
+        match section.as_str() {
+            "[interface]" => {
+                if let Some(value) = field(trimmed, "privatekey") {
+                    private_key = Some(value.to_string());
+                }
+                if let Some(value) = field(trimmed, "address") {
+                    address = Some(value.to_string());
+                }
+                if let Some(value) = field(trimmed, "dns") {
+                    dns = Some(value.to_string());
+                }
+                if let Some(value) = field(trimmed, "mtu") {
+                    mtu = value.parse::<u32>().ok();
+                }
+            }
+            "[peer]" => {
+                if let Some(value) = field(trimmed, "publickey") {
+                    public_key = Some(value.to_string());
+                }
+                if let Some(value) = field(trimmed, "presharedkey") {
+                    preshared_key = Some(value.to_string());
+                }
+                if let Some(value) = field(trimmed, "persistentkeepalive") {
+                    keepalive = value.parse::<u32>().ok();
+                }
+            }
+            _ => {}
         }
-        out.push_str(newline);
     }
 
-    if !replaced {
-        return Err("Template has no Endpoint line under [Peer]".into());
+    let private_key = private_key.ok_or("That config has no PrivateKey under [Interface]")?;
+    let address = address.ok_or("That config has no Address under [Interface]")?;
+    if !address.contains('/') {
+        return Err("The address must include a prefix length, e.g. 10.0.0.2/32".into());
     }
-    if !out.ends_with(newline) {
-        out.push_str(newline);
-    }
-    Ok(out)
+
+    Ok(WgProfile {
+        private_key,
+        preshared_key,
+        address,
+        public_key,
+        dns,
+        mtu,
+        keepalive,
+    })
 }
 
-pub fn write_runtime(app: &AppHandle, template: &str, endpoint: &str) -> Result<PathBuf, String> {
-    let body = rewrite_endpoint(template, endpoint)?;
+pub fn render_conf(profile: &WgProfile, endpoint: &str) -> String {
+    let public_key = profile
+        .public_key
+        .as_deref()
+        .unwrap_or(crate::model::AIRVPN_PUBLIC_KEY);
+    let dns = profile.dns.as_deref().unwrap_or(crate::model::AIRVPN_DNS);
+    let mtu = profile.mtu.unwrap_or(crate::model::AIRVPN_MTU);
+    let keepalive = profile.keepalive.unwrap_or(crate::model::AIRVPN_KEEPALIVE);
+
+    let mut out = String::new();
+    out.push_str("[Interface]\n");
+    out.push_str(&format!("Address = {}\n", profile.address));
+    out.push_str(&format!("PrivateKey = {}\n", profile.private_key));
+    out.push_str(&format!("MTU = {mtu}\n"));
+    out.push_str(&format!("DNS = {dns}\n"));
+    out.push_str("\n[Peer]\n");
+    out.push_str(&format!("PublicKey = {public_key}\n"));
+    if let Some(preshared) = profile.preshared_key.as_deref().filter(|key| !key.is_empty()) {
+        out.push_str(&format!("PresharedKey = {preshared}\n"));
+    }
+    out.push_str(&format!("Endpoint = {endpoint}\n"));
+    out.push_str(&format!("AllowedIPs = {}\n", crate::model::AIRVPN_ALLOWED_IPS));
+    out.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
+    out
+}
+
+pub fn fingerprint(profile: &WgProfile) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [&profile.private_key, &profile.address] {
+        for byte in part.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    for part in [profile.preshared_key.as_deref(), profile.public_key.as_deref()] {
+        for byte in part.unwrap_or("").as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hash:016x}")
+}
+
+pub fn write_runtime(
+    app: &AppHandle,
+    profile: &WgProfile,
+    endpoint: &str,
+) -> Result<PathBuf, String> {
+    let body = render_conf(profile, endpoint);
     let path = runtime_conf_path(app);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -239,40 +323,6 @@ pub fn write_runtime(app: &AppHandle, template: &str, endpoint: &str) -> Result<
     }
     std::fs::write(&path, body).map_err(|e| format!("Could not write the runtime config: {e}"))?;
     Ok(path)
-}
-
-pub fn peer_public_key(template: &str) -> Option<String> {
-    let mut section = String::new();
-
-    for line in template.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed.to_ascii_lowercase();
-            continue;
-        }
-        if section != "[peer]" {
-            continue;
-        }
-        if let Some((key, value)) = trimmed.split_once('=') {
-            if key.trim().eq_ignore_ascii_case("publickey") {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-    }
-
-    None
-}
-
-pub fn fingerprint(path: &str, template: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in template.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{path}#{hash:016x}")
 }
 
 pub fn validate_endpoint(endpoint: &str) -> Result<String, String> {
@@ -296,28 +346,48 @@ mod tests {
     const TEMPLATE: &str = "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = test-private\nMTU = 1320\nDNS = 10.128.0.1\n\n[Peer]\nPublicKey = test-public\nPresharedKey = test-shared\nEndpoint = earth3.vpn.airdns.org:1637\nAllowedIPs = 0.0.0.0/0,::/0\n";
 
     #[test]
-    fn swaps_only_the_endpoint() {
-        let out = rewrite_endpoint(TEMPLATE, "198.54.129.54:1637").expect("rewrite");
-        assert!(out.contains("Endpoint = 198.54.129.54:1637"));
-        assert!(!out.contains("earth3.vpn.airdns.org"));
-        assert!(out.contains("PrivateKey = test-private"));
-        assert!(out.contains("PresharedKey = test-shared"));
-        assert!(out.contains("AllowedIPs = 0.0.0.0/0,::/0"));
-        assert_eq!(out.matches("Endpoint =").count(), 1);
+    fn parses_a_conf_into_a_profile() {
+        let profile = parse_conf(TEMPLATE).expect("parse");
+        assert_eq!(profile.private_key, "test-private");
+        assert_eq!(profile.address, "10.0.0.2/32");
+        assert_eq!(profile.preshared_key.as_deref(), Some("test-shared"));
+        assert_eq!(profile.public_key.as_deref(), Some("test-public"));
+        assert_eq!(profile.mtu, Some(1320));
+        assert!(profile.ready());
     }
 
     #[test]
-    fn keeps_crlf_templates_crlf() {
-        let crlf = TEMPLATE.replace('\n', "\r\n");
-        let out = rewrite_endpoint(&crlf, "185.156.175.173:1637").expect("rewrite");
-        assert!(out.contains("Endpoint = 185.156.175.173:1637\r\n"));
-        assert!(!out.contains("\n\n"));
+    fn refuses_a_conf_without_credentials() {
+        assert!(parse_conf("[Interface]\nAddress = 10.0.0.2/32\n").is_err());
+        assert!(parse_conf("[Interface]\nPrivateKey = key\n").is_err());
+        assert!(parse_conf("[Interface]\nPrivateKey = key\nAddress = 10.0.0.2\n").is_err());
     }
 
     #[test]
-    fn refuses_template_without_endpoint() {
-        let out = rewrite_endpoint("[Interface]\nPrivateKey = test\n", "1.2.3.4:1637");
-        assert!(out.is_err());
+    fn renders_the_airvpn_defaults_when_unspecified() {
+        let profile = WgProfile {
+            private_key: "private".into(),
+            address: "10.0.0.2/32".into(),
+            ..Default::default()
+        };
+        let conf = render_conf(&profile, "1.2.3.4:1637");
+
+        assert!(conf.contains("Endpoint = 1.2.3.4:1637"));
+        assert!(conf.contains(crate::model::AIRVPN_PUBLIC_KEY));
+        assert!(conf.contains("MTU = 1320"));
+        assert!(conf.contains("DNS = 10.128.0.1, fd7d:76ee:e68f:a993::1"));
+        assert!(conf.contains("AllowedIPs = 0.0.0.0/0, ::/0"));
+        assert!(conf.contains("PersistentKeepalive = 15"));
+        assert!(!conf.contains("PresharedKey"));
+    }
+
+    #[test]
+    fn renders_a_parsed_conf_with_its_own_peer_key() {
+        let profile = parse_conf(TEMPLATE).expect("parse");
+        let conf = render_conf(&profile, "198.54.129.54:1637");
+        assert!(conf.contains("PublicKey = test-public"));
+        assert!(conf.contains("PresharedKey = test-shared"));
+        assert!(conf.contains("Endpoint = 198.54.129.54:1637"));
     }
 
     #[test]
@@ -393,24 +463,49 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_peer_public_key() {
-        let key = peer_public_key(TEMPLATE).expect("peer key");
-        assert_eq!(key, "test-public");
-        assert_eq!(
-            peer_public_key("[Interface]\nPublicKey = wrong-section\n"),
-            None
-        );
-        assert_eq!(peer_public_key(""), None);
+    fn fingerprint_tracks_the_credentials() {
+        let base = parse_conf(TEMPLATE).expect("parse");
+
+        let mut new_key = base.clone();
+        new_key.private_key = "another-private".into();
+        assert_ne!(fingerprint(&base), fingerprint(&new_key));
+
+        let mut new_address = base.clone();
+        new_address.address = "10.0.0.3/32".into();
+        assert_ne!(fingerprint(&base), fingerprint(&new_address));
+
+        let mut new_preshared = base.clone();
+        new_preshared.preshared_key = Some("another-shared".into());
+        assert_ne!(fingerprint(&base), fingerprint(&new_preshared));
     }
 
     #[test]
-    fn fingerprint_tracks_content_and_path() {
-        let base = fingerprint("C:\\a.conf", TEMPLATE);
-        assert_eq!(base, fingerprint("C:\\a.conf", TEMPLATE));
-        assert_ne!(base, fingerprint("C:\\b.conf", TEMPLATE));
-        let edited = TEMPLATE.replace("MTU = 1320", "MTU = 1280");
-        assert_ne!(edited, TEMPLATE);
-        assert_ne!(base, fingerprint("C:\\a.conf", &edited));
+    fn fingerprint_survives_an_endpoint_edit() {
+        let base = parse_conf(TEMPLATE).expect("parse");
+        let moved = parse_conf(&TEMPLATE.replace(
+            "earth3.vpn.airdns.org:1637",
+            "198.54.129.54:1637",
+        ))
+        .expect("parse");
+
+        assert_eq!(fingerprint(&base), fingerprint(&moved));
+        assert_ne!(
+            render_conf(&base, "1.1.1.1:1637"),
+            render_conf(&moved, "2.2.2.2:1637")
+        );
+    }
+
+    #[test]
+    fn profile_readiness_needs_a_key_and_a_prefixed_address() {
+        let mut profile = parse_conf(TEMPLATE).expect("parse");
+        assert!(profile.ready());
+
+        profile.private_key = String::new();
+        assert!(!profile.ready());
+
+        profile.private_key = "key".into();
+        profile.address = "10.0.0.2".into();
+        assert!(!profile.ready());
     }
 
     #[test]

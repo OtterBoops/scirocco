@@ -28,8 +28,6 @@ export interface Target {
 }
 
 export interface Settings {
-  template_path: string
-  template_exists: boolean
   tunnel_name: string
   presets: Preset[]
   zoom: number
@@ -37,6 +35,10 @@ export interface Settings {
   start_minimized: boolean
   auto_connect: boolean
   autostart: boolean
+  has_private_key: boolean
+  has_preshared_key: boolean
+  address: string
+  profile_ready: boolean
 }
 
 export interface FastestPick {
@@ -119,8 +121,8 @@ export interface StatusPanelProps {
   on_connect: () => void
   on_disconnect: () => void
   on_enable_service: () => void
-  on_pick: () => void
-  on_apply: (path: string) => void
+  on_import: () => void
+  on_save: (private_key: string, preshared_key: string, address: string) => void
   on_zoom: (factor: number) => void
   on_autostart: (enabled: boolean) => void
   on_launch_prefs: (start_minimized: boolean, auto_connect: boolean) => void
@@ -133,6 +135,6 @@ export interface StatusPanelProps {
 export interface TemplatePickerProps {
   settings: Settings | null
   busy: boolean
-  on_pick: () => void
-  on_apply: (path: string) => void
+  on_import: () => void
+  on_save: (private_key: string, preshared_key: string, address: string) => void
 }

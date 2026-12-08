@@ -253,10 +253,10 @@ export const App = () => {
     }
   }
 
-  const apply_template = async (path: string) => {
+  const import_conf = async (path: string) => {
     set_busy(true)
     try {
-      set_settings(await api.applyTemplate(path))
+      set_settings(await api.importWgConf(path))
     } catch (e) {
       set_error(String(e))
     } finally {
@@ -264,13 +264,34 @@ export const App = () => {
     }
   }
 
-  const pick_template = async () => {
+  const pick_conf = async () => {
     const file = await open({
       multiple: false,
       directory: false,
       filters: [{ name: 'WireGuard config', extensions: ['conf'] }],
     })
-    if (typeof file === 'string') await apply_template(file)
+    if (typeof file === 'string') await import_conf(file)
+  }
+
+  const save_credentials = async (
+    private_key: string,
+    preshared_key: string,
+    address: string,
+  ) => {
+    set_busy(true)
+    try {
+      set_settings(
+        await api.saveWgCredentials(
+          private_key.length > 0 ? private_key : null,
+          preshared_key.length > 0 ? preshared_key : null,
+          address,
+        ),
+      )
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
   }
 
   const pin = async (preset: Preset) => {
@@ -296,6 +317,9 @@ export const App = () => {
     try {
       const measured = await api.measureLatency(fresh)
       set_latency((current: Record<string, number>) => ({ ...current, ...measured }))
+      for (const ep of fresh) {
+        if (measured[ep] === undefined) measured_or_inflight.current.delete(ep)
+      }
     } catch {
       for (const ep of fresh) measured_or_inflight.current.delete(ep)
     }
@@ -365,7 +389,7 @@ export const App = () => {
     }
     for (const server of leaders.values()) seen.add(`${server.ip_v4_in3}:1637`)
 
-    return [...seen].slice(0, 24)
+    return [...seen].slice(0, 48)
   }, [servers, settings?.presets])
 
   const candidate_key = candidates.join('|')
@@ -417,7 +441,7 @@ export const App = () => {
           on_toggle_expand={() => set_rail_expanded((expanded) => !expanded)}
           on_quit={() => void api.quitApp()}
         />
-        <aside class="flex w-[340px] shrink-0 flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-panel shadow-[0_30px_70px_-40px_rgba(0,0,0,0.95)]">
+        <aside class="flex w-[368px] shrink-0 flex-col overflow-hidden rounded-2xl border border-white/[0.07] bg-panel shadow-[0_30px_70px_-40px_rgba(0,0,0,0.95)]">
           <Sidebar
             servers={servers}
             loading={loading}
@@ -454,8 +478,10 @@ export const App = () => {
             on_connect={() => (active ? void run_connect(active) : void quick_connect())}
             on_disconnect={() => void run_disconnect()}
             on_enable_service={() => void enable_service()}
-            on_pick={() => void pick_template()}
-            on_apply={(path) => void apply_template(path)}
+            on_import={() => void pick_conf()}
+            on_save={(private_key, preshared_key, address) =>
+              void save_credentials(private_key, preshared_key, address)
+            }
             on_zoom={(factor) => void apply_zoom(factor)}
             on_autostart={(enabled) => void toggle_autostart(enabled)}
             on_launch_prefs={(start_minimized, auto_connect) =>

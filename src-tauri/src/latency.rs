@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::time::Duration;
 
-const TIMEOUT_MS: u32 = 800;
+const TIMEOUT_MS: u32 = 1200;
 const SAMPLES: usize = 2;
 const DEFAULT_PORT: u16 = 1637;
-const MAX_WORKERS: usize = 16;
+const MAX_WORKERS: usize = 6;
+const MAX_ENDPOINTS: usize = 128;
 
 fn split(endpoint: &str) -> Option<(String, u16)> {
     let trimmed = endpoint.trim();
@@ -31,7 +32,8 @@ fn resolve_v4(host: &str) -> Option<Ipv4Addr> {
             IpAddr::V6(_) => None,
         };
     }
-    host.to_socket_addrs()
+    (host, 0)
+        .to_socket_addrs()
         .ok()?
         .find_map(|addr| match addr.ip() {
             IpAddr::V4(v4) => Some(v4),
@@ -127,9 +129,12 @@ pub fn measure(endpoints: &[String]) -> HashMap<String, u32> {
             unique.push(endpoint.clone());
         }
     }
-    unique.truncate(MAX_WORKERS * 2);
+    unique.truncate(MAX_ENDPOINTS);
 
-    for chunk in unique.chunks(MAX_WORKERS) {
+    for (index, chunk) in unique.chunks(MAX_WORKERS).enumerate() {
+        if index > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
         let mut handles = Vec::new();
         for endpoint in chunk.to_vec() {
             handles.push(std::thread::spawn(move || {
@@ -167,6 +172,11 @@ mod tests {
         assert_eq!(resolve_v4("127.0.0.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
         assert_eq!(resolve_v4("185.156.175.66"), Some(Ipv4Addr::new(185, 156, 175, 66)));
         assert_eq!(resolve_v4("::1"), None);
+    }
+
+    #[test]
+    fn resolves_hostname_via_tuple() {
+        assert_eq!(resolve_v4("localhost"), Some(Ipv4Addr::new(127, 0, 0, 1)));
     }
 
     #[test]

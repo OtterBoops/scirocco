@@ -369,20 +369,17 @@ export const Sidebar = (props: SidebarProps) => {
                       <span class={`shrink-0 text-dim transition-transform ${is_open ? 'rotate-90' : ''}`}>
                         <ChevronIcon />
                       </span>
-                      <CountryFlag code={group.code} size={13} />
-                      <span class="min-w-0 flex-1 truncate text-[13px] font-medium text-text">{group.name}</span>
-                      <span class="shrink-0 font-mono text-[11px] tabular-nums text-dim">
-                        {group.servers.length}
-                      </span>
-                      {group_rtt !== undefined && (
-                        <span
-                          title={`Best measured ping: ${group_rtt} ms`}
-                          class="w-10 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted"
-                        >
-                          {group_rtt}ms
+                      <CountryFlag code={group.code} size={14} />
+                      <span class="min-w-0 flex-1">
+                        <span class="block truncate text-[13px] font-medium leading-tight text-text">
+                          {group.name}
                         </span>
-                      )}
-                      <LoadBar value={average_load(group.servers)} width={28} />
+                        <span class="mt-0.5 block truncate text-[11px] leading-tight tabular-nums text-dim">
+                          {group.servers.length} {group.servers.length === 1 ? 'server' : 'servers'}
+                          {group_rtt !== undefined ? ` · ${group_rtt} ms` : ''}
+                        </span>
+                      </span>
+                      <LoadBar value={average_load(group.servers)} width={36} />
                     </button>
                     <button
                       type="button"
