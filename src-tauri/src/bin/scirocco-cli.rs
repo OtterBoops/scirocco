@@ -20,7 +20,7 @@ fn help() {
         "scirocco {}\n\n\
          USAGE:\n  \
          scirocco status [--json]\n  \
-         scirocco service install|uninstall|restart|status\n  \
+         scirocco service install|uninstall|start|stop|restart|status\n  \
          scirocco upgrade [path-to-setup.exe]\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -71,44 +71,49 @@ fn status(rest: &[String]) -> i32 {
     0
 }
 
+fn find_service_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin_name = if cfg!(windows) {
+        "scirocco-service.exe"
+    } else {
+        "scirocco-service"
+    };
+    let mut dir = exe.parent()?.to_path_buf();
+    for _ in 0..3 {
+        let candidate = dir.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        match dir.parent() {
+            Some(parent) => dir = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    None
+}
+
+fn run_service_flag(flag: &str) -> i32 {
+    let Some(service_exe) = find_service_exe() else {
+        eprintln!("scirocco-service binary not found next to or above this CLI");
+        return 1;
+    };
+    match Command::new(&service_exe).arg(flag).status() {
+        Ok(status) if status.success() => 0,
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("could not run {}: {err}", service_exe.display());
+            1
+        }
+    }
+}
+
 fn service_cmd(rest: &[String]) -> i32 {
     match rest.first().map(String::as_str) {
-        Some("install") => match service::install_self() {
-            Ok(()) => {
-                println!("installed and started {}", service::SERVICE_NAME);
-                0
-            }
-            Err(err) => {
-                eprintln!("install failed: {err}");
-                1
-            }
-        },
-        Some("uninstall") => match service::uninstall_self() {
-            Ok(()) => {
-                println!("removed {}", service::SERVICE_NAME);
-                0
-            }
-            Err(err) => {
-                eprintln!("uninstall failed: {err}");
-                1
-            }
-        },
-        Some("restart") => {
-            if let Err(err) = service::uninstall_self() {
-                eprintln!("could not stop the service: {err}");
-                return 1;
-            }
-            match service::install_self() {
-                Ok(()) => {
-                    println!("restarted {}", service::SERVICE_NAME);
-                    0
-                }
-                Err(err) => {
-                    eprintln!("could not start the service: {err}");
-                    1
-                }
-            }
-        }
+        Some("install") => run_service_flag("--install"),
+        Some("uninstall") => run_service_flag("--uninstall"),
+        Some("start") => run_service_flag("--start"),
+        Some("stop") => run_service_flag("--stop"),
+        Some("restart") => run_service_flag("--restart"),
         Some("status") => {
             println!(
                 "{} is {}",

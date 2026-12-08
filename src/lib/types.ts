@@ -39,6 +39,11 @@ export interface Settings {
   autostart: boolean
 }
 
+export interface FastestPick {
+  server: Server
+  rtt: number | null
+}
+
 export interface UpdateInfo {
   available: boolean
   version: string | null
@@ -97,6 +102,7 @@ export interface SidebarProps {
   on_pin: (preset: Preset) => void
   on_unpin: (id: string) => void
   latency: Record<string, number>
+  fastest: FastestPick | null
   on_measure_latency: (endpoints: string[]) => void
 }
 
@@ -121,6 +127,7 @@ export interface StatusPanelProps {
   on_check_updates: () => void
   update_info: UpdateInfo | null
   checking_update: boolean
+  on_service_control: (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => void
 }
 
 export interface TemplatePickerProps {

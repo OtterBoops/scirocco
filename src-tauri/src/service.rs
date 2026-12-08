@@ -523,14 +523,33 @@ mod win {
         sc_retry(&["delete", SERVICE_NAME], 6).map(|_| ())
     }
 
-    pub fn install_elevated(exe_dir: &Path) -> Result<(), String> {
+    pub fn start_self() -> Result<(), String> {
+        match sc_retry(&["start", SERVICE_NAME], 6) {
+            Ok(_) => Ok(()),
+            Err(err) if already_running(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn stop_self() -> Result<(), String> {
+        let _ = sc(&["stop", SERVICE_NAME]);
+        wait_for_state("STOPPED", 20);
+        Ok(())
+    }
+
+    pub fn restart_self() -> Result<(), String> {
+        stop_self()?;
+        start_self()
+    }
+
+    pub fn elevate(exe_dir: &Path, flag: &str) -> Result<(), String> {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
         let service = super::service_exe_near(exe_dir)
             .ok_or_else(|| "scirocco-service.exe was not found next to the application".to_string())?;
         let operation = wide("runas");
         let file = wide(&service.display().to_string());
-        let params = wide("--install");
+        let params = wide(flag);
 
         let result = unsafe {
             ShellExecuteW(
@@ -557,7 +576,10 @@ impl Response {
 }
 
 #[cfg(windows)]
-pub use win::{call, install_elevated, install_self, run_as_service, serve_forever, uninstall_self};
+pub use win::{
+    call, elevate, install_self, restart_self, run_as_service, serve_forever, start_self, stop_self,
+    uninstall_self,
+};
 
 #[cfg(windows)]
 pub fn ping() -> bool {
@@ -585,6 +607,24 @@ pub fn entry() {
             Ok(()) => println!("{SERVICE_NAME} removed"),
             Err(err) => {
                 eprintln!("uninstall failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if has("--start") || has("--stop") || has("--restart") {
+        let result = if has("--start") {
+            start_self()
+        } else if has("--stop") {
+            stop_self()
+        } else {
+            restart_self()
+        };
+        match result {
+            Ok(()) => println!("{SERVICE_NAME} updated"),
+            Err(err) => {
+                eprintln!("service control failed: {err}");
                 std::process::exit(1);
             }
         }
@@ -625,11 +665,6 @@ pub fn call(_request: &Request) -> Result<Response, String> {
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-pub fn install_elevated(_exe_dir: &Path) -> Result<(), String> {
-    Err("the background service is only available on Windows".into())
-}
-
-#[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn entry() {
     eprintln!("the Scirocco background service runs on Windows only");
 }
@@ -641,6 +676,26 @@ pub fn install_self() -> Result<(), String> {
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
 pub fn uninstall_self() -> Result<(), String> {
+    Err("Windows only".into())
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn start_self() -> Result<(), String> {
+    Err("Windows only".into())
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn stop_self() -> Result<(), String> {
+    Err("Windows only".into())
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn restart_self() -> Result<(), String> {
+    Err("Windows only".into())
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+pub fn elevate(_exe_dir: &Path, _flag: &str) -> Result<(), String> {
     Err("Windows only".into())
 }
 
@@ -899,13 +954,25 @@ mod linux {
         serve_forever(super::tools_next_to(&dir));
     }
 
-    pub fn install_elevated(exe_dir: &Path) -> Result<(), String> {
+    pub fn start_self() -> Result<(), String> {
+        systemctl(&["start", SERVICE_NAME]).map(|_| ())
+    }
+
+    pub fn stop_self() -> Result<(), String> {
+        systemctl(&["stop", SERVICE_NAME]).map(|_| ())
+    }
+
+    pub fn restart_self() -> Result<(), String> {
+        systemctl(&["restart", SERVICE_NAME]).map(|_| ())
+    }
+
+    pub fn elevate(exe_dir: &Path, flag: &str) -> Result<(), String> {
         let service = super::service_exe_near(exe_dir).ok_or_else(|| {
             "scirocco-service was not found next to the application".to_string()
         })?;
         let status = Command::new("pkexec")
             .arg(&service)
-            .arg("--install")
+            .arg(flag)
             .status()
             .map_err(|e| format!("could not launch pkexec: {e}"))?;
         if status.success() {
@@ -943,6 +1010,23 @@ mod linux {
             }
             return;
         }
+        if has("--start") || has("--stop") || has("--restart") {
+            let result = if has("--start") {
+                start_self()
+            } else if has("--stop") {
+                stop_self()
+            } else {
+                restart_self()
+            };
+            match result {
+                Ok(()) => println!("{SERVICE_NAME} updated"),
+                Err(err) => {
+                    eprintln!("service control failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         if has("--ping") {
             if ping() {
                 println!("ok");
@@ -958,5 +1042,6 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    call, entry, install_elevated, install_self, ping, run_as_service, serve_forever, uninstall_self,
+    call, elevate, entry, install_self, ping, restart_self, run_as_service, serve_forever,
+    start_self, stop_self, uninstall_self,
 };

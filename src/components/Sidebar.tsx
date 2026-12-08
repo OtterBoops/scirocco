@@ -95,6 +95,7 @@ export const Sidebar = (props: SidebarProps) => {
     on_pin,
     on_unpin,
     latency,
+    fastest,
     on_measure_latency,
   } = props
 
@@ -145,6 +146,16 @@ export const Sidebar = (props: SidebarProps) => {
     return list.sort((a, b) => a.name.localeCompare(b.name))
   }, [servers, query])
 
+  const countries_key = groups.map((group) => group.code).join('|')
+
+  useEffect(() => {
+    const endpoints = groups
+      .map((group) => group.servers[0])
+      .filter((server): server is Server => server !== undefined)
+      .map((server) => server_preset(server).endpoint)
+    if (endpoints.length > 0) on_measure_latency(endpoints)
+  }, [countries_key])
+
   const expanded_key = groups
     .filter((group) => open[group.code] ?? query.trim().length > 0)
     .map((group) => group.code)
@@ -156,17 +167,6 @@ export const Sidebar = (props: SidebarProps) => {
       .flatMap((group) => group.servers.map((server) => server_preset(server).endpoint))
     if (endpoints.length > 0) on_measure_latency(endpoints)
   }, [expanded_key])
-
-  const fastest = useMemo(
-    () =>
-      servers
-        .filter((server) => server.health.toLowerCase() === 'ok')
-        .reduce<Server | null>(
-          (acc, server) => (acc === null || server.currentload < acc.currentload ? server : acc),
-          null,
-        ),
-    [servers],
-  )
 
   const preset_selection = (preset: Preset): Selection => ({
     kind: 'preset',
@@ -250,11 +250,24 @@ export const Sidebar = (props: SidebarProps) => {
                 <BoltIcon />
               </span>
               <span class="min-w-0 flex-1">
-                <span class="block text-[13px] font-semibold leading-tight text-text">Fastest server</span>
+                <span class="block text-[13px] font-semibold leading-tight text-text">
+                  {fastest === null
+                    ? 'No healthy server'
+                    : fastest.rtt === null
+                      ? 'Lowest load'
+                      : 'Fastest server'}
+                </span>
                 <span class="mt-0.5 block truncate text-[11px] leading-tight tabular-nums text-dim">
-                  {fastest
-                    ? `${fastest.public_name} · ${fastest.country_name} · ${clamp_load(fastest.currentload)}%`
-                    : 'Lowest load right now'}
+                  {fastest === null
+                    ? 'Refresh the server list'
+                    : [
+                        fastest.server.public_name,
+                        fastest.server.location,
+                        fastest.rtt === null ? null : `${fastest.rtt} ms`,
+                        `${clamp_load(fastest.server.currentload)}%`,
+                      ]
+                        .filter((part) => part !== null)
+                        .join(' · ')}
                 </span>
               </span>
               <span class="shrink-0 text-[11px] font-semibold uppercase tracking-[0.1em] text-accent opacity-0 transition-opacity group-hover:opacity-100">
@@ -338,6 +351,13 @@ export const Sidebar = (props: SidebarProps) => {
               const is_open = open[group.code] ?? query.trim().length > 0
               const group_target = country_preset(group)
               const group_pin = pinned_by(group_target.endpoint)
+              const group_rtts = group.servers
+                .map((server) => latency[server_preset(server).endpoint])
+                .filter((ms): ms is number => ms !== undefined)
+              const group_rtt =
+                group_rtts.length > 0
+                  ? Math.min(...group_rtts)
+                  : latency[group_target.endpoint]
               return (
                 <div key={group.code}>
                   <div class="group flex items-center gap-1.5 rounded-lg hover:bg-white/[0.04]">
@@ -354,7 +374,15 @@ export const Sidebar = (props: SidebarProps) => {
                       <span class="shrink-0 font-mono text-[11px] tabular-nums text-dim">
                         {group.servers.length}
                       </span>
-                      <LoadBar value={average_load(group.servers)} width={36} />
+                      {group_rtt !== undefined && (
+                        <span
+                          title={`Best measured ping: ${group_rtt} ms`}
+                          class="w-10 shrink-0 text-right font-mono text-[11px] tabular-nums text-muted"
+                        >
+                          {group_rtt}ms
+                        </span>
+                      )}
+                      <LoadBar value={average_load(group.servers)} width={28} />
                     </button>
                     <button
                       type="button"

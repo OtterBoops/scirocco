@@ -1,13 +1,23 @@
 import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { Rail } from './components/Rail'
 import { Sidebar } from './components/Sidebar'
 import { StatusPanel } from './components/StatusPanel'
 import type { ThroughputSample } from './components/ThroughputChart'
 import * as api from './lib/api'
 import { country_of_endpoint, load_of_endpoint } from './lib/lookup'
-import type { EnvInfo, Preset, Selection, Server, Settings, Tab, TunnelSnapshot, UpdateInfo } from './lib/types'
+import type {
+  EnvInfo,
+  FastestPick,
+  Preset,
+  Selection,
+  Server,
+  Settings,
+  Tab,
+  TunnelSnapshot,
+  UpdateInfo,
+} from './lib/types'
 
 const idle: TunnelSnapshot = {
   state: 'disconnected',
@@ -21,7 +31,7 @@ const idle: TunnelSnapshot = {
   error: null,
 }
 
-const MAX_SAMPLES = 60
+const MAX_SAMPLES = 300
 const ZOOM_STEPS = [0.85, 0.9, 1, 1.1, 1.25]
 
 export const App = () => {
@@ -42,10 +52,12 @@ export const App = () => {
   const [checking_update, set_checking_update] = useState(false)
 
   const last_bytes = useRef<{ rx: number; tx: number; at: number } | null>(null)
+  const measured_or_inflight = useRef<Set<string>>(new Set())
 
   const refresh = async () => {
     set_loading(true)
     set_error(null)
+    measured_or_inflight.current.clear()
     try {
       set_servers(await api.fetchServers())
     } catch (e) {
@@ -80,13 +92,20 @@ export const App = () => {
   }, [])
 
   useEffect(() => {
+    let cancelled = false
     let stop = () => undefined as void
-    void listen<TunnelSnapshot>('tunnel://state', (event) => set_snapshot(event.payload)).then(
-      (unlisten) => {
-        stop = unlisten
-      },
-    )
-    return () => stop()
+
+    void listen<TunnelSnapshot>('tunnel://state', (event) => {
+      if (!cancelled) set_snapshot(event.payload)
+    }).then((unlisten) => {
+      if (cancelled) unlisten()
+      else stop = unlisten
+    })
+
+    return () => {
+      cancelled = true
+      stop()
+    }
   }, [])
 
   useEffect(() => {
@@ -189,21 +208,23 @@ export const App = () => {
   }
 
   const quick_connect = async () => {
-    const best = servers
-      .filter((server) => server.health.toLowerCase() === 'ok')
-      .reduce<Server | null>(
-        (acc, server) => (acc === null || server.currentload < acc.currentload ? server : acc),
-        null,
-      )
+    const pick =
+      fastest?.server ??
+      servers
+        .filter((server) => server.health.toLowerCase() === 'ok')
+        .reduce<Server | null>(
+          (acc, server) => (acc === null || server.currentload < acc.currentload ? server : acc),
+          null,
+        )
 
-    if (best) {
+    if (pick) {
       await run_connect({
         kind: 'server',
-        id: best.ip_v4_in3,
-        label: best.public_name,
-        region: `${best.country_name} · ${best.location}`,
-        endpoint: `${best.ip_v4_in3}:1637`,
-        load: best.currentload,
+        id: pick.ip_v4_in3,
+        label: pick.public_name,
+        region: `${pick.country_name} · ${pick.location}`,
+        endpoint: `${pick.ip_v4_in3}:1637`,
+        load: pick.currentload,
       })
       return
     }
@@ -269,12 +290,14 @@ export const App = () => {
   }
 
   const measure = async (endpoints: string[]) => {
-    if (endpoints.length === 0) return
+    const fresh = endpoints.filter((ep) => ep && !measured_or_inflight.current.has(ep))
+    if (fresh.length === 0) return
+    for (const ep of fresh) measured_or_inflight.current.add(ep)
     try {
-      const measured = await api.measureLatency(endpoints)
+      const measured = await api.measureLatency(fresh)
       set_latency((current: Record<string, number>) => ({ ...current, ...measured }))
     } catch {
-      return
+      for (const ep of fresh) measured_or_inflight.current.delete(ep)
     }
   }
 
@@ -292,6 +315,17 @@ export const App = () => {
       set_settings(await api.setLaunchPrefs(start_minimized, auto_connect))
     } catch (e) {
       set_error(String(e))
+    }
+  }
+
+  const service_control = async (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => {
+    set_busy(true)
+    try {
+      set_env(await api.controlService(action))
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
     }
   }
 
@@ -316,6 +350,48 @@ export const App = () => {
       set_busy(false)
     }
   }
+
+  const candidates = useMemo(() => {
+    const seen = new Set<string>()
+    for (const preset of settings?.presets ?? []) seen.add(preset.endpoint)
+
+    const leaders = new Map<string, Server>()
+    for (const server of servers) {
+      if (server.health.toLowerCase() !== 'ok') continue
+      const current = leaders.get(server.country_code)
+      if (!current || server.currentload < current.currentload) {
+        leaders.set(server.country_code, server)
+      }
+    }
+    for (const server of leaders.values()) seen.add(`${server.ip_v4_in3}:1637`)
+
+    return [...seen].slice(0, 24)
+  }, [servers, settings?.presets])
+
+  const candidate_key = candidates.join('|')
+
+  useEffect(() => {
+    if (candidates.length > 0) void measure(candidates)
+  }, [candidate_key])
+
+  const fastest = useMemo<FastestPick | null>(() => {
+    const healthy = servers.filter(
+      (server) => server.health.toLowerCase() === 'ok' && server.currentload < 75,
+    )
+
+    const ranked = healthy
+      .map((server) => ({ server, rtt: latency[`${server.ip_v4_in3}:1637`] }))
+      .filter((entry): entry is { server: Server; rtt: number } => entry.rtt !== undefined)
+      .sort((a, b) => a.rtt - b.rtt)
+
+    if (ranked.length > 0) return { server: ranked[0].server, rtt: ranked[0].rtt }
+
+    const by_load = healthy.reduce<Server | null>(
+      (acc, server) => (acc === null || server.currentload < acc.currentload ? server : acc),
+      null,
+    )
+    return by_load === null ? null : { server: by_load, rtt: null }
+  }, [servers, latency])
 
   const active = selection ?? null
   const endpoint = snapshot.endpoint ?? active?.endpoint ?? null
@@ -360,6 +436,7 @@ export const App = () => {
             on_pin={(preset) => void pin(preset)}
             on_unpin={(id) => void unpin(id)}
             latency={latency}
+            fastest={fastest}
             on_measure_latency={(endpoints) => void measure(endpoints)}
           />
         </aside>
@@ -387,6 +464,7 @@ export const App = () => {
             on_check_updates={() => void check_updates()}
             update_info={update_info}
             checking_update={checking_update}
+            on_service_control={(action) => void service_control(action)}
           />
         </section>
       </div>

@@ -6,6 +6,19 @@ import { format_bytes, format_rate, format_uptime } from '../lib/lookup'
 import type { StatusPanelProps, TunnelState } from '../lib/types'
 
 const ZOOMS = [0.85, 0.9, 1, 1.1, 1.25]
+const WINDOWS = [2, 5, 10]
+const SAMPLES_PER_MINUTE = 30
+
+const format_age = (secs: number | null) => {
+  if (secs === null) return '—'
+  const whole = Math.max(0, Math.floor(secs))
+  if (whole < 60) return `${whole}s ago`
+  const mins = Math.floor(whole / 60)
+  const rem = whole % 60
+  if (mins < 60) return rem === 0 ? `${mins}m ago` : `${mins}m ${rem}s ago`
+  const hours = Math.floor(mins / 60)
+  return `${hours}h ${mins % 60}m ago`
+}
 
 const file_name = (path: string | null | undefined) => {
   if (!path) return null
@@ -80,6 +93,7 @@ const SettingsView = (props: StatusPanelProps) => {
     on_check_updates,
     update_info,
     checking_update,
+    on_service_control,
   } = props
   const needs_service = env !== null && env.wireguard_exe !== null && !env.service_running && !env.elevated
   const current_zoom = settings?.zoom ?? 1
@@ -204,6 +218,28 @@ const SettingsView = (props: StatusPanelProps) => {
           </button>
         )}
 
+        <div class="mt-3 flex flex-wrap gap-1.5">
+          {(['start', 'stop', 'restart', 'uninstall'] as const).map((action) => (
+            <button
+              key={action}
+              type="button"
+              onClick={() => on_service_control(action)}
+              disabled={
+                busy ||
+                (action === 'start' && env?.service_running === true) ||
+                (action === 'stop' && env?.service_running === false)
+              }
+              class={`rounded-lg border px-3 py-1.5 text-[11px] font-medium capitalize transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                action === 'uninstall'
+                  ? 'border-bad/30 text-bad hover:bg-bad/10'
+                  : 'border-white/[0.09] bg-white/[0.04] text-text hover:bg-white/[0.08]'
+              }`}
+            >
+              {action}
+            </button>
+          ))}
+        </div>
+
         <dl class="mt-3 grid grid-cols-1 gap-x-6 gap-y-1.5 border-t border-white/[0.06] pt-3 text-[11px] sm:grid-cols-2">
           <div class="flex justify-between gap-3">
             <dt class="text-dim">WireGuard</dt>
@@ -231,6 +267,7 @@ export const StatusPanel = (props: StatusPanelProps) => {
   const { tab, snapshot, target, env, settings, country, samples, busy, on_connect, on_disconnect } = props
   const [now, set_now] = useState(() => Date.now())
   const [started_at, set_started_at] = useState<number | null>(null)
+  const [window_minutes, set_window_minutes] = useState(5)
 
   const connected = snapshot.state === 'connected'
   const engaged = connected || snapshot.state === 'connecting' || snapshot.state === 'disconnecting'
@@ -247,7 +284,8 @@ export const StatusPanel = (props: StatusPanelProps) => {
 
   if (tab === 'settings') return <SettingsView {...props} />
 
-  const latest = samples.length > 0 ? samples[samples.length - 1] : { down: 0, up: 0 }
+  const windowed = samples.slice(-window_minutes * SAMPLES_PER_MINUTE)
+  const latest = windowed.length > 0 ? windowed[windowed.length - 1] : { down: 0, up: 0 }
   const uptime = started_at === null ? '00:00:00' : format_uptime((now - started_at) / 1000)
 
   const title = connected
@@ -339,15 +377,32 @@ export const StatusPanel = (props: StatusPanelProps) => {
       )}
 
       <section class="flex min-h-[180px] flex-1 flex-col rounded-2xl border border-white/[0.07] bg-card px-5 pb-3 pt-3.5">
-        <div class="flex items-baseline justify-between gap-3">
+        <div class="flex items-center justify-between gap-3">
           <span class="text-[11px] font-semibold uppercase tracking-[0.14em] text-dim">Throughput</span>
+          <div class="flex items-center gap-1">
+            {WINDOWS.map((minutes) => (
+              <button
+                key={minutes}
+                type="button"
+                onClick={() => set_window_minutes(minutes)}
+                aria-pressed={window_minutes === minutes}
+                class={`rounded-md px-1.5 py-0.5 text-[10px] font-medium tabular-nums transition-colors ${
+                  window_minutes === minutes
+                    ? 'bg-accent/15 text-accent'
+                    : 'text-dim hover:text-muted'
+                }`}
+              >
+                {minutes}m
+              </button>
+            ))}
+          </div>
           <span class="flex items-baseline gap-4 font-mono text-[13px] tabular-nums">
             <span class="text-accent">↓ {format_rate(latest.down)}</span>
             <span class="text-ok">↑ {format_rate(latest.up)}</span>
           </span>
         </div>
         <div class="mt-2.5 min-h-0 flex-1">
-          <ThroughputChart samples={samples} height="100%" class="h-full w-full" />
+          <ThroughputChart samples={windowed} height="100%" class="h-full w-full" />
         </div>
         <div class="mt-2 flex items-baseline justify-between font-mono text-[11px] tabular-nums text-dim">
           <span>total ↓ {format_bytes(snapshot.rx_bytes)}</span>
@@ -367,7 +422,7 @@ export const StatusPanel = (props: StatusPanelProps) => {
         <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
           <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Handshake</div>
           <div class="mt-1 truncate font-mono text-[13px] tabular-nums text-text">
-            {snapshot.handshake_age_secs === null ? '—' : `${Math.floor(snapshot.handshake_age_secs)}s ago`}
+            {format_age(snapshot.handshake_age_secs)}
           </div>
         </div>
         <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">

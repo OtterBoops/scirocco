@@ -62,6 +62,11 @@ impl ClientState {
         f(&mut rt);
     }
 
+    fn generation(&self) -> u64 {
+        let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.generation
+    }
+
     fn next_generation(&self) -> u64 {
         let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.generation = rt.generation.wrapping_add(1);
@@ -146,19 +151,30 @@ fn set_endpoint_via(tools: &Tools, pubkey: &str, endpoint: &str) -> Result<(), S
 
 fn spawn_ip_lookup(app: AppHandle, generation: u64) {
     tauri::async_runtime::spawn(async move {
-        let Some(ip) = airvpn::public_ip().await else {
-            return;
-        };
-        let state = app.state::<ClientState>();
-        let mut applied = false;
-        state.update(|rt| {
-            if rt.generation == generation && rt.state == "connected" {
-                rt.public_ip = Some(ip);
-                applied = true;
+        for delay_ms in [0u64, 1000, 2000, 3000] {
+            if delay_ms > 0 {
+                tokio_sleep(delay_ms).await;
             }
-        });
-        if applied {
-            emit(&app, &state.snapshot());
+            if app.state::<ClientState>().generation() != generation {
+                return;
+            }
+            let Some(ip) = airvpn::public_ip().await else {
+                continue;
+            };
+            let state = app.state::<ClientState>();
+            let mut applied = false;
+            state.update(|rt| {
+                let stable = rt.state.is_empty()
+                    || matches!(rt.state.as_str(), "connected" | "disconnected");
+                if rt.generation == generation && stable {
+                    rt.public_ip = Some(ip);
+                    applied = true;
+                }
+            });
+            if applied {
+                emit(&app, &state.snapshot());
+            }
+            return;
         }
     });
 }
@@ -332,7 +348,7 @@ fn fail(app: &AppHandle, message: String) -> TunnelSnapshot {
 async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
     let _transition = state.transition.lock().await;
-    state.next_generation();
+    let generation = state.next_generation();
 
     state.update(|rt| {
         rt.state = "disconnecting".into();
@@ -369,6 +385,7 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
 
     let snapshot = state.snapshot();
     emit(&app, &snapshot);
+    spawn_ip_lookup(app.clone(), generation);
     snapshot
 }
 
@@ -580,16 +597,26 @@ fn set_zoom(app: AppHandle, window: tauri::WebviewWindow, factor: f64) -> Result
 }
 
 #[tauri::command]
-async fn install_service(app: AppHandle) -> Result<EnvInfo, String> {
+async fn control_service(app: AppHandle, action: String) -> Result<EnvInfo, String> {
+    let flag = match action.as_str() {
+        "install" => "--install",
+        "uninstall" => "--uninstall",
+        "start" => "--start",
+        "stop" => "--stop",
+        "restart" => "--restart",
+        other => return Err(format!("unknown service action: {other}")),
+    };
+
     let dir = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
         .ok_or_else(|| "Could not locate the application directory.".to_string())?;
 
-    service::install_elevated(&dir)?;
+    service::elevate(&dir, flag)?;
 
+    let expect_running = !matches!(action.as_str(), "stop" | "uninstall");
     for _ in 0..40 {
-        if service::ping() {
+        if service::ping() == expect_running {
             break;
         }
         tokio_sleep(250).await;
@@ -613,6 +640,7 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
     match probe {
         Ok(stats) => {
             if matches!(snapshot.state.as_str(), "disconnected" | "error") {
+                let generation = state.next_generation();
                 state.update(|rt| {
                     rt.state = "connected".into();
                     rt.error = None;
@@ -620,6 +648,7 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
                 snapshot.state = "connected".into();
                 snapshot.error = None;
                 refresh_tray(&app);
+                spawn_ip_lookup(app.clone(), generation);
             }
             snapshot.handshake_age_secs = wireguard::handshake_age(&stats);
             snapshot.rx_bytes = Some(stats.rx_bytes);
@@ -627,6 +656,7 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
         }
         Err(_) => {
             if snapshot.state == "connected" {
+                let generation = state.next_generation();
                 state.update(|rt| {
                     rt.state = "disconnected".into();
                     rt.public_ip = None;
@@ -634,6 +664,7 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
                 snapshot.state = "disconnected".into();
                 snapshot.public_ip = None;
                 refresh_tray(&app);
+                spawn_ip_lookup(app.clone(), generation);
             }
         }
     }
@@ -704,9 +735,9 @@ pub fn run() {
             set_zoom,
             set_autostart,
             set_launch_prefs,
+            control_service,
             check_updates,
             measure_latency,
-            install_service,
             get_snapshot,
             connect,
             disconnect,
@@ -716,6 +747,7 @@ pub fn run() {
         .setup(|app| {
             tray::init(app.handle())?;
             refresh_tray(app.handle());
+            spawn_ip_lookup(app.handle().clone(), app.state::<ClientState>().generation());
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_zoom(config::zoom(app.handle()));

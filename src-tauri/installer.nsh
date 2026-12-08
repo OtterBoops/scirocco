@@ -44,6 +44,7 @@
         WriteRegStr HKCU "Environment" "Path" "$0;$LOCALAPPDATA\Scirocco\bin"
       ${EndIf}
       WriteRegStr HKCU "Software\Scirocco" "CliOnPath" "1"
+      SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=2000
     ${EndIf}
   ${EndIf}
 !macroend

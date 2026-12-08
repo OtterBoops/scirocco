@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::time::Duration;
 
-const TIMEOUT: Duration = Duration::from_millis(800);
-const SAMPLES: usize = 3;
+const TIMEOUT_MS: u32 = 800;
+const SAMPLES: usize = 2;
 const DEFAULT_PORT: u16 = 1637;
-const MAX_WORKERS: usize = 48;
+const MAX_WORKERS: usize = 16;
 
 fn split(endpoint: &str) -> Option<(String, u16)> {
     let trimmed = endpoint.trim();
@@ -24,36 +24,99 @@ fn split(endpoint: &str) -> Option<(String, u16)> {
     }
 }
 
-fn resolve(host: &str, port: u16) -> Option<SocketAddr> {
+fn resolve_v4(host: &str) -> Option<Ipv4Addr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(SocketAddr::new(ip, port));
+        return match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        };
     }
-    host.to_socket_addrs().ok()?.next()
+    host.to_socket_addrs()
+        .ok()?
+        .find_map(|addr| match addr.ip() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
 }
 
-/// Round-trip to the entry point measured with a TCP SYN. A refused connection
-/// still timed a full RTT — the host answered — so it counts as a success.
-fn probe(endpoint: &str) -> Option<u32> {
-    let (host, port) = split(endpoint)?;
-    let addr = resolve(&host, port)?;
-    let mut best: Option<u128> = None;
+#[cfg(windows)]
+fn echo(addr: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
 
-    for _ in 0..SAMPLES {
-        let started = Instant::now();
-        match TcpStream::connect_timeout(&addr, TIMEOUT) {
-            Ok(_) => {
-                let elapsed = started.elapsed().as_millis();
-                best = Some(best.map_or(elapsed, |current| current.min(elapsed)));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                let elapsed = started.elapsed().as_millis();
-                best = Some(best.map_or(elapsed, |current| current.min(elapsed)));
-            }
-            Err(_) => return None,
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho, ICMP_ECHO_REPLY,
+    };
+
+    const PAYLOAD: [u8; 32] = [0u8; 32];
+    const REPLY_BYTES: usize = size_of::<ICMP_ECHO_REPLY>() + PAYLOAD.len() + 64;
+
+    #[repr(C, align(8))]
+    struct Reply([u8; REPLY_BYTES]);
+
+    unsafe {
+        let handle = IcmpCreateFile();
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
         }
+
+        let destination = u32::from_ne_bytes(addr.octets());
+        let mut reply = Reply([0u8; REPLY_BYTES]);
+        let replies = IcmpSendEcho(
+            handle,
+            destination,
+            PAYLOAD.as_ptr() as *const c_void,
+            PAYLOAD.len() as u16,
+            std::ptr::null(),
+            reply.0.as_mut_ptr() as *mut c_void,
+            REPLY_BYTES as u32,
+            timeout_ms,
+        );
+        IcmpCloseHandle(handle);
+
+        if replies == 0 {
+            return None;
+        }
+
+        let echo = &*(reply.0.as_ptr() as *const ICMP_ECHO_REPLY);
+        if echo.Status != 0 {
+            return None;
+        }
+        Some(echo.RoundTripTime)
+    }
+}
+
+#[cfg(not(windows))]
+fn echo(addr: Ipv4Addr, timeout_ms: u32) -> Option<u32> {
+    let seconds = ((timeout_ms as f64) / 1000.0).ceil().max(1.0) as u64;
+    let output = std::process::Command::new("ping")
+        .args(["-c", "1", "-W", &seconds.to_string(), &addr.to_string()])
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
     }
 
-    best.map(|elapsed| elapsed.min(u32::MAX as u128) as u32)
+    let text = String::from_utf8_lossy(&output.stdout);
+    let marker = text.find("time=")?;
+    let rest = &text[marker + 5..];
+    let value = rest.split_whitespace().next()?.trim_end_matches("ms");
+    value.parse::<f64>().ok().map(|ms| ms.round() as u32)
+}
+
+fn probe(endpoint: &str) -> Option<u32> {
+    let (host, _port) = split(endpoint)?;
+    let addr = resolve_v4(&host)?;
+
+    let mut best: Option<u32> = None;
+    for _ in 0..SAMPLES {
+        if let Some(ms) = echo(addr, TIMEOUT_MS) {
+            best = Some(best.map_or(ms, |current| current.min(ms)));
+        }
+    }
+    best
 }
 
 pub fn measure(endpoints: &[String]) -> HashMap<String, u32> {
@@ -66,22 +129,22 @@ pub fn measure(endpoints: &[String]) -> HashMap<String, u32> {
     }
     unique.truncate(MAX_WORKERS * 2);
 
-    let mut handles = Vec::new();
     for chunk in unique.chunks(MAX_WORKERS) {
+        let mut handles = Vec::new();
         for endpoint in chunk.to_vec() {
-            let label = endpoint.clone();
             handles.push(std::thread::spawn(move || {
-                let value = probe(&label);
-                (label, value)
+                let value = probe(&endpoint);
+                (endpoint, value)
             }));
         }
-        while let Some(handle) = handles.pop() {
+        for handle in handles {
             if let Ok((label, Some(ms))) = handle.join() {
                 results.insert(label, ms);
             }
         }
     }
 
+    let _ = Duration::from_millis(TIMEOUT_MS as u64);
     results
 }
 
@@ -100,26 +163,28 @@ mod tests {
     }
 
     #[test]
-    fn resolves_literal_addresses_without_dns() {
-        let addr = resolve("127.0.0.1", 1637).expect("addr");
-        assert_eq!(addr.port(), 1637);
-        assert!(addr.ip().is_loopback());
+    fn resolves_literal_ipv4_without_dns() {
+        assert_eq!(resolve_v4("127.0.0.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(resolve_v4("185.156.175.66"), Some(Ipv4Addr::new(185, 156, 175, 66)));
+        assert_eq!(resolve_v4("::1"), None);
     }
 
     #[test]
-    fn probes_a_local_listener() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let value = probe(&format!("127.0.0.1:{port}"));
-        assert!(value.is_some());
+    fn pings_loopback_over_icmp() {
+        let value = probe("127.0.0.1:1637").expect("loopback should answer ICMP");
+        assert!(value < 100, "loopback RTT was {value} ms");
     }
 
     #[test]
-    fn skips_blank_and_dedupes() {
+    fn skips_blank_endpoints() {
         let empty: Vec<String> = vec![];
         assert!(measure(&empty).is_empty());
+        assert!(measure(&["".into(), "   ".into()]).is_empty());
+    }
 
-        let values = measure(&["".into(), "  ".into()]);
-        assert!(values.is_empty());
+    #[test]
+    fn dedupes_repeated_endpoints() {
+        let values = measure(&["127.0.0.1:1637".into(), "127.0.0.1:1637".into()]);
+        assert_eq!(values.len(), 1);
     }
 }

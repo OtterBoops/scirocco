@@ -18,5 +18,7 @@ export const setAutostart = (enabled: boolean) => invoke<boolean>('set_autostart
 export const setLaunchPrefs = (start_minimized: boolean, auto_connect: boolean) =>
   invoke<Settings>('set_launch_prefs', { startMinimized: start_minimized, autoConnect: auto_connect })
 export const checkUpdates = () => invoke<UpdateInfo>('check_updates')
+export const controlService = (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') =>
+  invoke<EnvInfo>('control_service', { action })
 export const measureLatency = (endpoints: string[]) =>
   invoke<Record<string, number>>('measure_latency', { endpoints })
