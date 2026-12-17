@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -105,13 +105,34 @@ pub fn load(app: &AppHandle) -> Persisted {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
+fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+    std::fs::write(path, body)
+}
+
 pub fn save(app: &AppHandle, value: &Persisted) -> Result<(), String> {
     let path = settings_file(app);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
     }
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("Could not write settings: {e}"))
+    write_private(&path, &body).map_err(|e| format!("Could not write settings: {e}"))
 }
 
 pub fn presets(app: &AppHandle) -> Vec<Preset> {
@@ -317,12 +338,22 @@ pub fn write_runtime(
 ) -> Result<PathBuf, String> {
     let body = render_conf(profile, endpoint);
     let path = runtime_conf_path(app);
+    write_runtime_conf(&path, &body)?;
+    Ok(path)
+}
+
+fn write_runtime_conf(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create runtime directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Could not restrict runtime directory: {e}"))?;
+        }
     }
-    std::fs::write(&path, body).map_err(|e| format!("Could not write the runtime config: {e}"))?;
-    Ok(path)
+    write_private(path, body).map_err(|e| format!("Could not write the runtime config: {e}"))
 }
 
 pub fn validate_endpoint(endpoint: &str) -> Result<String, String> {
@@ -554,5 +585,80 @@ mod tests {
         let out = sanitize_presets(vec![pin("", "Ain", "Zurich", "185.156.175.66:1637")])
             .expect("sanitize");
         assert_eq!(out[0].id, "185.156.175.66:1637");
+    }
+
+    #[cfg(unix)]
+    struct TempDir(PathBuf);
+
+    #[cfg(unix)]
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("scirocco-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_conf_and_dir_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("runtime-perms");
+        let runtime_dir = temp.0.join("runtime");
+        let path = runtime_dir.join(format!("{TUNNEL_NAME}.conf"));
+        let profile = parse_conf(TEMPLATE).expect("parse");
+        let body = render_conf(&profile, "1.2.3.4:1637");
+
+        write_runtime_conf(&path, &body).expect("write runtime");
+        assert!(body.contains("PrivateKey = test-private"));
+        assert_eq!(mode_of(&runtime_dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen file");
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen dir");
+        write_runtime_conf(&path, &body).expect("rewrite runtime");
+        assert_eq!(mode_of(&runtime_dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("settings-perms");
+        let path = temp.0.join("settings.json");
+        let mut settings = Persisted::default();
+        settings.zoom = Some(1.1);
+        let body = serde_json::to_string_pretty(&settings).expect("serialize");
+
+        write_private(&path, &body).expect("write settings");
+        assert_eq!(mode_of(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+        write_private(&path, &body).expect("rewrite settings");
+        assert_eq!(mode_of(&path), 0o600);
     }
 }
