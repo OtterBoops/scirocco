@@ -336,14 +336,18 @@ async fn tokio_sleep(ms: u64) {
         .ok();
 }
 
-fn fail(app: &AppHandle, message: String) -> TunnelSnapshot {
-    let state = app.state::<ClientState>();
+fn fail_state(state: &ClientState, message: String) -> TunnelSnapshot {
     state.update(|rt| {
         rt.state = "error".into();
         rt.error = Some(message);
         rt.public_ip = None;
     });
-    let snapshot = state.snapshot();
+    state.snapshot()
+}
+
+fn fail(app: &AppHandle, message: String) -> TunnelSnapshot {
+    let state = app.state::<ClientState>();
+    let snapshot = fail_state(&state, message);
     emit(app, &snapshot);
     snapshot
 }
@@ -376,20 +380,13 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
                 rt.server_label = None;
                 rt.location = None;
             });
+            let snapshot = state.snapshot();
+            emit(&app, &snapshot);
+            spawn_ip_lookup(app.clone(), generation);
+            snapshot
         }
-        Err(err) => {
-            state.update(|rt| {
-                rt.state = "disconnected".into();
-                rt.error = Some(err);
-                rt.public_ip = None;
-            });
-        }
+        Err(err) => fail(&app, err),
     }
-
-    let snapshot = state.snapshot();
-    emit(&app, &snapshot);
-    spawn_ip_lookup(app.clone(), generation);
-    snapshot
 }
 
 async fn quick_connect_inner(app: AppHandle) -> TunnelSnapshot {
@@ -868,5 +865,20 @@ mod tests {
         let state = ClientState::default();
         assert_eq!(state.snapshot().state, "disconnected");
         assert!(state.last_target().is_none());
+    }
+
+    #[test]
+    fn disconnect_failures_land_in_the_error_state() {
+        let state = ClientState::default();
+        state.update(|rt| {
+            rt.state = "connected".into();
+            rt.public_ip = Some("10.0.0.1".into());
+        });
+
+        let failed = fail_state(&state, "wg-quick down failed".into());
+        assert_eq!(failed.state, "error");
+        assert_eq!(failed.error.as_deref(), Some("wg-quick down failed"));
+        assert!(failed.public_ip.is_none());
+        assert_eq!(state.snapshot().state, "error");
     }
 }
