@@ -160,7 +160,10 @@ mod tests {
     #[test]
     fn splits_host_and_port() {
         assert_eq!(split("1.2.3.4:1637"), Some(("1.2.3.4".into(), 1637)));
-        assert_eq!(split("ch3.vpn.airdns.org:1637"), Some(("ch3.vpn.airdns.org".into(), 1637)));
+        assert_eq!(
+            split("ch3.vpn.airdns.org:1637"),
+            Some(("ch3.vpn.airdns.org".into(), 1637))
+        );
         assert_eq!(split("1.2.3.4"), Some(("1.2.3.4".into(), DEFAULT_PORT)));
         assert_eq!(split("[::1]:443"), Some(("::1".into(), 443)));
         assert_eq!(split(""), None);
@@ -170,7 +173,10 @@ mod tests {
     #[test]
     fn resolves_literal_ipv4_without_dns() {
         assert_eq!(resolve_v4("127.0.0.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
-        assert_eq!(resolve_v4("185.156.175.66"), Some(Ipv4Addr::new(185, 156, 175, 66)));
+        assert_eq!(
+            resolve_v4("185.156.175.66"),
+            Some(Ipv4Addr::new(185, 156, 175, 66))
+        );
         assert_eq!(resolve_v4("::1"), None);
     }
 

@@ -13,9 +13,15 @@ pub const TUNNEL_NAME: &str = crate::config::TUNNEL_NAME;
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Ping,
-    Install { conf: String },
-    Uninstall { name: String },
-    Show { name: String },
+    Install {
+        conf: String,
+    },
+    Uninstall {
+        name: String,
+    },
+    Show {
+        name: String,
+    },
     SetEndpoint {
         name: String,
         pubkey: String,
@@ -161,13 +167,13 @@ mod win {
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
     use windows_sys::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
         SERVICE_ACCEPT_STOP, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_STATUS,
-        SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+        SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
         SERVICE_WIN32_OWN_PROCESS,
     };
 
@@ -309,9 +315,7 @@ mod win {
                     }
                     let tools = Arc::clone(&shared);
                     let raw = handle as usize;
-                    std::thread::spawn(move || unsafe {
-                        serve_connection(raw as HANDLE, &tools)
-                    });
+                    std::thread::spawn(move || unsafe { serve_connection(raw as HANDLE, &tools) });
                 }
                 None => std::thread::sleep(Duration::from_millis(250)),
             }
@@ -356,11 +360,8 @@ mod win {
 
     unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core::PWSTR) {
         let name = wide(SERVICE_NAME);
-        let handle = RegisterServiceCtrlHandlerExW(
-            name.as_ptr(),
-            Some(control_handler),
-            std::ptr::null(),
-        );
+        let handle =
+            RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(control_handler), std::ptr::null());
         STATUS_HANDLE.store(handle as isize, Ordering::SeqCst);
         report(SERVICE_RUNNING);
 
@@ -545,8 +546,9 @@ mod win {
     pub fn elevate(exe_dir: &Path, flag: &str) -> Result<(), String> {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
-        let service = super::service_exe_near(exe_dir)
-            .ok_or_else(|| "scirocco-service.exe was not found next to the application".to_string())?;
+        let service = super::service_exe_near(exe_dir).ok_or_else(|| {
+            "scirocco-service.exe was not found next to the application".to_string()
+        })?;
         let operation = wide("runas");
         let file = wide(&service.display().to_string());
         let params = wide(flag);
@@ -577,8 +579,8 @@ impl Response {
 
 #[cfg(windows)]
 pub use win::{
-    call, elevate, install_self, restart_self, run_as_service, serve_forever, start_self, stop_self,
-    uninstall_self,
+    call, elevate, install_self, restart_self, run_as_service, serve_forever, start_self,
+    stop_self, uninstall_self,
 };
 
 #[cfg(windows)]
@@ -833,8 +835,8 @@ mod linux {
 
     pub fn call(request: &Request) -> Result<Response, String> {
         let payload = serde_json::to_string(request).map_err(|e| e.to_string())?;
-        let mut stream = UnixStream::connect(SOCKET_PATH)
-            .map_err(|e| format!("service unavailable: {e}"))?;
+        let mut stream =
+            UnixStream::connect(SOCKET_PATH).map_err(|e| format!("service unavailable: {e}"))?;
 
         stream
             .write_all(payload.as_bytes())
@@ -967,9 +969,8 @@ mod linux {
     }
 
     pub fn elevate(exe_dir: &Path, flag: &str) -> Result<(), String> {
-        let service = super::service_exe_near(exe_dir).ok_or_else(|| {
-            "scirocco-service was not found next to the application".to_string()
-        })?;
+        let service = super::service_exe_near(exe_dir)
+            .ok_or_else(|| "scirocco-service was not found next to the application".to_string())?;
         let status = Command::new("pkexec")
             .arg(&service)
             .arg(flag)

@@ -118,7 +118,11 @@ fn service_cmd(rest: &[String]) -> i32 {
             println!(
                 "{} is {}",
                 service::SERVICE_NAME,
-                if service::ping() { "running" } else { "not answering" }
+                if service::ping() {
+                    "running"
+                } else {
+                    "not answering"
+                }
             );
             0
         }

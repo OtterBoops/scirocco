@@ -2,8 +2,8 @@ mod airvpn;
 pub mod config;
 mod latency;
 mod model;
-mod tray;
 pub mod service;
+mod tray;
 pub mod wireguard;
 
 use std::path::Path;
@@ -207,16 +207,15 @@ async fn connect_inner(
     let _transition = state.transition.lock().await;
     let generation = state.next_generation();
 
-    let profile = match config::profile(&app) {
-        Some(profile) if profile.ready() => profile,
-        _ => {
-            return fail(
+    let profile =
+        match config::profile(&app) {
+            Some(profile) if profile.ready() => profile,
+            _ => return fail(
                 &app,
                 "No AirVPN credentials yet. Open Settings and import a .conf or paste your keys."
                     .into(),
-            )
-        }
-    };
+            ),
+        };
 
     let fingerprint = config::fingerprint(&profile);
     let peer_key = Some(
@@ -427,7 +426,8 @@ pub(crate) async fn connect_last_target(app: AppHandle) {
         .last_target()
         .or_else(|| config::last_target(&app));
 
-    let fallback = remembered.or_else(|| config::presets(&app).into_iter().next().map(Target::from));
+    let fallback =
+        remembered.or_else(|| config::presets(&app).into_iter().next().map(Target::from));
 
     match fallback {
         Some(target) => {
@@ -448,9 +448,18 @@ async fn fetch_servers() -> Result<Vec<Server>, String> {
 fn get_settings(app: AppHandle) -> Settings {
     let profile = config::profile(&app);
     Settings {
-        has_private_key: profile.as_ref().map(|p| p.has_private_key()).unwrap_or(false),
-        has_preshared_key: profile.as_ref().map(|p| p.has_preshared_key()).unwrap_or(false),
-        address: profile.as_ref().map(|p| p.address.clone()).unwrap_or_default(),
+        has_private_key: profile
+            .as_ref()
+            .map(|p| p.has_private_key())
+            .unwrap_or(false),
+        has_preshared_key: profile
+            .as_ref()
+            .map(|p| p.has_preshared_key())
+            .unwrap_or(false),
+        address: profile
+            .as_ref()
+            .map(|p| p.address.clone())
+            .unwrap_or_default(),
         profile_ready: profile.as_ref().map(|p| p.ready()).unwrap_or(false),
         tunnel_name: config::TUNNEL_NAME.into(),
         presets: config::presets(&app),
@@ -464,8 +473,7 @@ fn get_settings(app: AppHandle) -> Settings {
 
 #[tauri::command]
 fn import_wg_conf(app: AppHandle, path: String) -> Result<Settings, String> {
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("Could not read {path}: {e}"))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("Could not read {path}: {e}"))?;
     let profile = config::parse_conf(&text)?;
     config::save_profile(&app, profile)?;
     Ok(get_settings(app))
@@ -484,10 +492,16 @@ fn save_wg_credentials(
     }
 
     let mut profile = config::profile(&app).unwrap_or_default();
-    if let Some(key) = private_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
+    if let Some(key) = private_key
+        .map(|value| value.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
         profile.private_key = key;
     }
-    if let Some(key) = preshared_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
+    if let Some(key) = preshared_key
+        .map(|value| value.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
         profile.preshared_key = Some(key);
     }
     profile.address = address;
@@ -701,7 +715,12 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
 }
 
 #[tauri::command]
-async fn connect(app: AppHandle, endpoint: String, label: String, region: String) -> TunnelSnapshot {
+async fn connect(
+    app: AppHandle,
+    endpoint: String,
+    label: String,
+    region: String,
+) -> TunnelSnapshot {
     connect_inner(app, endpoint, label, region).await
 }
 
@@ -776,7 +795,10 @@ pub fn run() {
         .setup(|app| {
             tray::init(app.handle())?;
             refresh_tray(app.handle());
-            spawn_ip_lookup(app.handle().clone(), app.state::<ClientState>().generation());
+            spawn_ip_lookup(
+                app.handle().clone(),
+                app.state::<ClientState>().generation(),
+            );
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_zoom(config::zoom(app.handle()));

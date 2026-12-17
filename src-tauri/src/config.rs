@@ -398,11 +398,18 @@ pub fn render_conf(profile: &WgProfile, endpoint: &str) -> String {
     out.push_str(&format!("DNS = {dns}\n"));
     out.push_str("\n[Peer]\n");
     out.push_str(&format!("PublicKey = {public_key}\n"));
-    if let Some(preshared) = profile.preshared_key.as_deref().filter(|key| !key.is_empty()) {
+    if let Some(preshared) = profile
+        .preshared_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+    {
         out.push_str(&format!("PresharedKey = {preshared}\n"));
     }
     out.push_str(&format!("Endpoint = {endpoint}\n"));
-    out.push_str(&format!("AllowedIPs = {}\n", crate::model::AIRVPN_ALLOWED_IPS));
+    out.push_str(&format!(
+        "AllowedIPs = {}\n",
+        crate::model::AIRVPN_ALLOWED_IPS
+    ));
     out.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
     out
 }
@@ -415,7 +422,10 @@ pub fn fingerprint(profile: &WgProfile) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    for part in [profile.preshared_key.as_deref(), profile.public_key.as_deref()] {
+    for part in [
+        profile.preshared_key.as_deref(),
+        profile.public_key.as_deref(),
+    ] {
         for byte in part.unwrap_or("").as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -431,12 +441,22 @@ pub fn write_runtime(
 ) -> Result<PathBuf, String> {
     let body = render_conf(profile, endpoint);
     let path = runtime_conf_path(app);
+    write_runtime_conf(&path, &body)?;
+    Ok(path)
+}
+
+fn write_runtime_conf(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create runtime directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Could not restrict runtime directory: {e}"))?;
+        }
     }
-    std::fs::write(&path, body).map_err(|e| format!("Could not write the runtime config: {e}"))?;
-    Ok(path)
+    write_private(path, body).map_err(|e| format!("Could not write the runtime config: {e}"))
 }
 
 pub fn validate_endpoint(endpoint: &str) -> Result<String, String> {
@@ -547,8 +567,18 @@ mod tests {
     #[test]
     fn sanitize_trims_and_keeps_order() {
         let out = sanitize_presets(vec![
-            pin("nl", "  Netherlands ", " 3 servers ", " nl3.vpn.airdns.org:1637 "),
-            pin("198.54.129.54", "Albali", "United States · Los Angeles", "198.54.129.54:1637"),
+            pin(
+                "nl",
+                "  Netherlands ",
+                " 3 servers ",
+                " nl3.vpn.airdns.org:1637 ",
+            ),
+            pin(
+                "198.54.129.54",
+                "Albali",
+                "United States · Los Angeles",
+                "198.54.129.54:1637",
+            ),
         ])
         .expect("sanitize");
         assert_eq!(out.len(), 2);
@@ -562,7 +592,12 @@ mod tests {
     fn sanitize_drops_duplicate_endpoints() {
         let out = sanitize_presets(vec![
             pin("ch", "Switzerland", "Zurich", "ch3.vpn.airdns.org:1637"),
-            pin("ch-again", "Switzerland", "Zurich", "CH3.vpn.airdns.org:1637"),
+            pin(
+                "ch-again",
+                "Switzerland",
+                "Zurich",
+                "CH3.vpn.airdns.org:1637",
+            ),
         ])
         .expect("sanitize");
         assert_eq!(out.len(), 1);
@@ -596,11 +631,9 @@ mod tests {
     #[test]
     fn fingerprint_survives_an_endpoint_edit() {
         let base = parse_conf(TEMPLATE).expect("parse");
-        let moved = parse_conf(&TEMPLATE.replace(
-            "earth3.vpn.airdns.org:1637",
-            "198.54.129.54:1637",
-        ))
-        .expect("parse");
+        let moved =
+            parse_conf(&TEMPLATE.replace("earth3.vpn.airdns.org:1637", "198.54.129.54:1637"))
+                .expect("parse");
 
         assert_eq!(fingerprint(&base), fingerprint(&moved));
         assert_ne!(
@@ -812,5 +845,60 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_conf_and_dir_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("runtime-perms");
+        let runtime_dir = temp.0.join("runtime");
+        let path = runtime_dir.join(format!("{TUNNEL_NAME}.conf"));
+        let profile = parse_conf(TEMPLATE).expect("parse");
+        let body = render_conf(&profile, "1.2.3.4:1637");
+
+        write_runtime_conf(&path, &body).expect("write runtime");
+        assert!(body.contains("PrivateKey = test-private"));
+        assert_eq!(mode_of(&runtime_dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen file");
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen dir");
+        write_runtime_conf(&path, &body).expect("rewrite runtime");
+        assert_eq!(mode_of(&runtime_dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("settings-perms");
+        let path = temp.0.join("settings.json");
+        let mut settings = Persisted::default();
+        settings.zoom = Some(1.1);
+        let body = serde_json::to_string_pretty(&settings).expect("serialize");
+
+        write_private(&path, &body).expect("write settings");
+        assert_eq!(mode_of(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+        write_private(&path, &body).expect("rewrite settings");
+        assert_eq!(mode_of(&path), 0o600);
     }
 }

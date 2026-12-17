@@ -124,6 +124,19 @@ fn run(exe: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn stage_conf(conf: &Path, target: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(conf, target).map_err(|e| format!("Could not stage the runtime config: {e}"))?;
+    std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("Could not restrict {}: {e}", target.display()))
+}
+
+#[cfg(target_os = "linux")]
 pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
     let wg_quick = tools
         .wg_quick
@@ -132,11 +145,7 @@ pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
 
     let name = crate::config::TUNNEL_NAME;
     let target = Path::new("/etc/wireguard").join(format!("{name}.conf"));
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
-    }
-    std::fs::copy(conf, &target).map_err(|e| format!("Could not stage the runtime config: {e}"))?;
+    stage_conf(conf, &target)?;
 
     run(wg_quick, &["up", name])
         .map(|_| ())
@@ -180,10 +189,9 @@ pub fn uninstall(tools: &Tools, name: &str) -> Result<(), String> {
 }
 
 pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> Result<(), String> {
-    let exe = tools
-        .wg
-        .as_deref()
-        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
+    let exe = tools.wg.as_deref().ok_or_else(|| {
+        "wg.exe was not found next to wireguard.exe or in Program Files.".to_string()
+    })?;
 
     if name.trim().is_empty() || pubkey.trim().is_empty() || endpoint.trim().is_empty() {
         return Err("set needs a tunnel name, a peer key and an endpoint".into());
@@ -191,17 +199,23 @@ pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> 
 
     run(
         exe,
-        &["set", name.trim(), "peer", pubkey.trim(), "endpoint", endpoint.trim()],
+        &[
+            "set",
+            name.trim(),
+            "peer",
+            pubkey.trim(),
+            "endpoint",
+            endpoint.trim(),
+        ],
     )
     .map(|_| ())
     .map_err(|e| format!("Could not move the tunnel endpoint: {e}"))
 }
 
 pub fn show(tools: &Tools, name: &str) -> Result<PeerStats, String> {
-    let exe = tools
-        .wg
-        .as_deref()
-        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
+    let exe = tools.wg.as_deref().ok_or_else(|| {
+        "wg.exe was not found next to wireguard.exe or in Program Files.".to_string()
+    })?;
     let dump = run(exe, &["show", name, "dump"])?;
     Ok(parse_dump(&dump))
 }
@@ -351,5 +365,48 @@ mod tests {
             ..Default::default()
         };
         assert!(handshake_age(&recent).unwrap() < 5);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TempDir(PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("scirocco-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stages_the_conf_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("stage-conf");
+        let source = temp.0.join("source.conf");
+        let target = temp.0.join("etc").join("wireguard").join("scirocco.conf");
+        let body = "[Interface]\nPrivateKey = secret\n";
+        std::fs::write(&source, body).expect("write source");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen source");
+
+        stage_conf(&source, &target).expect("stage");
+        let mode = std::fs::metadata(&target)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&target).expect("read"), body);
     }
 }
