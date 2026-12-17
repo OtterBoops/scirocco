@@ -189,9 +189,10 @@ pub fn uninstall(tools: &Tools, name: &str) -> Result<(), String> {
 }
 
 pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> Result<(), String> {
-    let exe = tools.wg.as_deref().ok_or_else(|| {
-        "wg.exe was not found next to wireguard.exe or in Program Files.".to_string()
-    })?;
+    let exe = tools
+        .wg
+        .as_deref()
+        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
 
     if name.trim().is_empty() || pubkey.trim().is_empty() || endpoint.trim().is_empty() {
         return Err("set needs a tunnel name, a peer key and an endpoint".into());
@@ -199,23 +200,17 @@ pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> 
 
     run(
         exe,
-        &[
-            "set",
-            name.trim(),
-            "peer",
-            pubkey.trim(),
-            "endpoint",
-            endpoint.trim(),
-        ],
+        &["set", name.trim(), "peer", pubkey.trim(), "endpoint", endpoint.trim()],
     )
     .map(|_| ())
     .map_err(|e| format!("Could not move the tunnel endpoint: {e}"))
 }
 
 pub fn show(tools: &Tools, name: &str) -> Result<PeerStats, String> {
-    let exe = tools.wg.as_deref().ok_or_else(|| {
-        "wg.exe was not found next to wireguard.exe or in Program Files.".to_string()
-    })?;
+    let exe = tools
+        .wg
+        .as_deref()
+        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
     let dump = run(exe, &["show", name, "dump"])?;
     Ok(parse_dump(&dump))
 }

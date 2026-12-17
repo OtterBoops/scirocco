@@ -398,18 +398,11 @@ pub fn render_conf(profile: &WgProfile, endpoint: &str) -> String {
     out.push_str(&format!("DNS = {dns}\n"));
     out.push_str("\n[Peer]\n");
     out.push_str(&format!("PublicKey = {public_key}\n"));
-    if let Some(preshared) = profile
-        .preshared_key
-        .as_deref()
-        .filter(|key| !key.is_empty())
-    {
+    if let Some(preshared) = profile.preshared_key.as_deref().filter(|key| !key.is_empty()) {
         out.push_str(&format!("PresharedKey = {preshared}\n"));
     }
     out.push_str(&format!("Endpoint = {endpoint}\n"));
-    out.push_str(&format!(
-        "AllowedIPs = {}\n",
-        crate::model::AIRVPN_ALLOWED_IPS
-    ));
+    out.push_str(&format!("AllowedIPs = {}\n", crate::model::AIRVPN_ALLOWED_IPS));
     out.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
     out
 }
@@ -422,10 +415,7 @@ pub fn fingerprint(profile: &WgProfile) -> String {
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
-    for part in [
-        profile.preshared_key.as_deref(),
-        profile.public_key.as_deref(),
-    ] {
+    for part in [profile.preshared_key.as_deref(), profile.public_key.as_deref()] {
         for byte in part.unwrap_or("").as_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
@@ -567,18 +557,8 @@ mod tests {
     #[test]
     fn sanitize_trims_and_keeps_order() {
         let out = sanitize_presets(vec![
-            pin(
-                "nl",
-                "  Netherlands ",
-                " 3 servers ",
-                " nl3.vpn.airdns.org:1637 ",
-            ),
-            pin(
-                "198.54.129.54",
-                "Albali",
-                "United States · Los Angeles",
-                "198.54.129.54:1637",
-            ),
+            pin("nl", "  Netherlands ", " 3 servers ", " nl3.vpn.airdns.org:1637 "),
+            pin("198.54.129.54", "Albali", "United States · Los Angeles", "198.54.129.54:1637"),
         ])
         .expect("sanitize");
         assert_eq!(out.len(), 2);
@@ -592,12 +572,7 @@ mod tests {
     fn sanitize_drops_duplicate_endpoints() {
         let out = sanitize_presets(vec![
             pin("ch", "Switzerland", "Zurich", "ch3.vpn.airdns.org:1637"),
-            pin(
-                "ch-again",
-                "Switzerland",
-                "Zurich",
-                "CH3.vpn.airdns.org:1637",
-            ),
+            pin("ch-again", "Switzerland", "Zurich", "CH3.vpn.airdns.org:1637"),
         ])
         .expect("sanitize");
         assert_eq!(out.len(), 1);
@@ -631,9 +606,11 @@ mod tests {
     #[test]
     fn fingerprint_survives_an_endpoint_edit() {
         let base = parse_conf(TEMPLATE).expect("parse");
-        let moved =
-            parse_conf(&TEMPLATE.replace("earth3.vpn.airdns.org:1637", "198.54.129.54:1637"))
-                .expect("parse");
+        let moved = parse_conf(&TEMPLATE.replace(
+            "earth3.vpn.airdns.org:1637",
+            "198.54.129.54:1637",
+        ))
+        .expect("parse");
 
         assert_eq!(fingerprint(&base), fingerprint(&moved));
         assert_ne!(

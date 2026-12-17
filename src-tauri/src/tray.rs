@@ -4,9 +4,7 @@ use tauri::{AppHandle, Manager, Wry};
 
 use crate::config;
 use crate::model::Preset;
-use crate::{
-    connect_inner, connect_last_target, disconnect_inner, quick_connect_inner, quit_inner,
-};
+use crate::{connect_inner, connect_last_target, disconnect_inner, quick_connect_inner, quit_inner};
 
 fn toggle_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
@@ -65,13 +63,7 @@ fn build_menu(
     )?;
     let quick = MenuItem::with_id(app, "quick", "Quick Connect", quick_enabled, None::<&str>)?;
     let connect = MenuItem::with_id(app, "connect", "Connect", connect_enabled, None::<&str>)?;
-    let disconnect = MenuItem::with_id(
-        app,
-        "disconnect",
-        "Disconnect",
-        disconnect_enabled,
-        None::<&str>,
-    )?;
+    let disconnect = MenuItem::with_id(app, "disconnect", "Disconnect", disconnect_enabled, None::<&str>)?;
     let toggle = MenuItem::with_id(app, "toggle", "Show / Hide", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
@@ -123,8 +115,8 @@ pub fn refresh(app: &AppHandle, state: &str, label: Option<&str>) -> tauri::Resu
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let menu = build_menu(app, &config::presets(app), "disconnected", None)?;
 
-    let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip(format!("Scirocco — {}", status_text("disconnected", None)));
+    let mut builder =
+        TrayIconBuilder::with_id("main").tooltip(format!("Scirocco — {}", status_text("disconnected", None)));
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
