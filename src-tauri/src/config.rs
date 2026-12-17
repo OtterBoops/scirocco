@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -98,20 +98,134 @@ pub fn settings_file(app: &AppHandle) -> PathBuf {
 }
 
 pub fn load(app: &AppHandle) -> Persisted {
-    let path = settings_file(app);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    load_from(&settings_file(app))
+}
+
+fn load_from(path: &Path) -> Persisted {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Persisted::default(),
+        Err(err) => {
+            eprintln!(
+                "settings at {} could not be read ({err}); preserving the file",
+                path.display()
+            );
+            preserve_corrupt(path);
+            return Persisted::default();
+        }
+    };
+    match serde_json::from_str::<Persisted>(&raw) {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!(
+                "settings at {} could not be parsed ({err}); preserving the file",
+                path.display()
+            );
+            preserve_corrupt(path);
+            Persisted::default()
+        }
+    }
+}
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".into());
+    let first = path.with_file_name(format!("{name}.corrupt-backup"));
+    if !first.exists() {
+        return first;
+    }
+    for suffix in 1u32.. {
+        let candidate = path.with_file_name(format!("{name}.corrupt-backup.{suffix}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn preserve_corrupt(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    let backup = corrupt_backup_path(path);
+    if let Err(err) = std::fs::rename(path, &backup) {
+        eprintln!(
+            "could not back up {} to {}: {err}",
+            path.display(),
+            backup.display()
+        );
+    }
+}
+
+fn existing_settings_are_valid(path: &Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<Persisted>(&raw).is_ok(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn temp_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".into());
+    path.with_file_name(format!("{name}.tmp.{}", std::process::id()))
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(body.as_bytes())?;
+    file.sync_all()?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, body: &str) -> std::io::Result<()> {
+    std::fs::write(path, body)
 }
 
 pub fn save(app: &AppHandle, value: &Persisted) -> Result<(), String> {
-    let path = settings_file(app);
+    save_to(&settings_file(app), value)
+}
+
+fn save_to(path: &Path, value: &Persisted) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
     }
+    if !existing_settings_are_valid(path) {
+        return Err(format!(
+            "Refusing to overwrite unreadable settings at {}",
+            path.display()
+        ));
+    }
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| format!("Could not write settings: {e}"))
+    let tmp = temp_path(path);
+    if let Err(err) = write_private(&tmp, &body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not write settings: {err}"));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not replace settings: {err}"));
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
 }
 
 pub fn presets(app: &AppHandle) -> Vec<Preset> {
@@ -317,12 +431,22 @@ pub fn write_runtime(
 ) -> Result<PathBuf, String> {
     let body = render_conf(profile, endpoint);
     let path = runtime_conf_path(app);
+    write_runtime_conf(&path, &body)?;
+    Ok(path)
+}
+
+fn write_runtime_conf(path: &Path, body: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create runtime directory: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("Could not restrict runtime directory: {e}"))?;
+        }
     }
-    std::fs::write(&path, body).map_err(|e| format!("Could not write the runtime config: {e}"))?;
-    Ok(path)
+    write_private(path, body).map_err(|e| format!("Could not write the runtime config: {e}"))
 }
 
 pub fn validate_endpoint(endpoint: &str) -> Result<String, String> {
@@ -554,5 +678,204 @@ mod tests {
         let out = sanitize_presets(vec![pin("", "Ain", "Zurich", "185.156.175.66:1637")])
             .expect("sanitize");
         assert_eq!(out[0].id, "185.156.175.66:1637");
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("scirocco-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn missing_settings_load_as_defaults() {
+        let temp = TempDir::new("missing-settings");
+        let path = temp.0.join("settings.json");
+
+        let loaded = load_from(&path);
+        assert!(loaded.zoom.is_none());
+        assert!(loaded.profile.is_none());
+        assert!(loaded.presets.is_none());
+        assert!(!loaded.start_minimized);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn corrupt_settings_are_backed_up_and_preserved() {
+        let temp = TempDir::new("corrupt-settings");
+        let path = temp.0.join("settings.json");
+        let raw = "{\"profile\":{\"private_key\":\"secret\"";
+        std::fs::write(&path, raw).expect("write corrupt");
+
+        let loaded = load_from(&path);
+        assert!(loaded.profile.is_none());
+        assert!(!path.exists());
+        let backup = temp.0.join("settings.json.corrupt-backup");
+        assert_eq!(std::fs::read_to_string(&backup).expect("read backup"), raw);
+
+        let mut next = Persisted::default();
+        next.zoom = Some(1.1);
+        save_to(&path, &next).expect("save after backup");
+        assert_eq!(std::fs::read_to_string(&backup).expect("read backup"), raw);
+        let stored: Persisted =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read settings"))
+                .expect("parse settings");
+        assert_eq!(stored.zoom, Some(1.1));
+    }
+
+    #[test]
+    fn an_existing_corrupt_backup_is_not_clobbered() {
+        let temp = TempDir::new("second-corrupt-settings");
+        let path = temp.0.join("settings.json");
+
+        std::fs::write(&path, "first broken").expect("write first");
+        let _ = load_from(&path);
+        std::fs::write(&path, "second broken").expect("write second");
+        let _ = load_from(&path);
+
+        let first = temp.0.join("settings.json.corrupt-backup");
+        let second = temp.0.join("settings.json.corrupt-backup.1");
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("read first"),
+            "first broken"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).expect("read second"),
+            "second broken"
+        );
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_an_unpreserved_corrupt_file() {
+        let temp = TempDir::new("refuse-corrupt-settings");
+        let path = temp.0.join("settings.json");
+        let raw = "{ not json";
+        std::fs::write(&path, raw).expect("write corrupt");
+
+        let err = save_to(&path, &Persisted::default()).unwrap_err();
+        assert!(err.contains("Refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).expect("still there"), raw);
+    }
+
+    #[test]
+    fn atomic_save_round_trips_without_leaving_temp_files() {
+        let temp = TempDir::new("atomic-settings");
+        let path = temp.0.join("settings.json");
+        let mut value = Persisted::default();
+        value.zoom = Some(1.1);
+        value.start_minimized = true;
+        value.auto_connect = true;
+        value.presets = Some(vec![pin(
+            "nl",
+            "Netherlands",
+            "3 servers",
+            "nl3.vpn.airdns.org:1637",
+        )]);
+
+        save_to(&path, &value).expect("save");
+        let loaded = load_from(&path);
+        assert_eq!(loaded.zoom, Some(1.1));
+        assert!(loaded.start_minimized);
+        assert!(loaded.auto_connect);
+        assert_eq!(loaded.presets.expect("presets").len(), 1);
+
+        value.zoom = Some(0.9);
+        save_to(&path, &value).expect("resave");
+        assert_eq!(load_from(&path).zoom, Some(0.9));
+
+        let leftovers: Vec<String> = std::fs::read_dir(&temp.0)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "left temp files: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("settings-mode");
+        let path = temp.0.join("settings.json");
+        save_to(&path, &Persisted::default()).expect("save");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_conf_and_dir_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("runtime-perms");
+        let runtime_dir = temp.0.join("runtime");
+        let path = runtime_dir.join(format!("{TUNNEL_NAME}.conf"));
+        let profile = parse_conf(TEMPLATE).expect("parse");
+        let body = render_conf(&profile, "1.2.3.4:1637");
+
+        write_runtime_conf(&path, &body).expect("write runtime");
+        assert!(body.contains("PrivateKey = test-private"));
+        assert_eq!(mode_of(&runtime_dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+            .expect("loosen file");
+        std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen dir");
+        write_runtime_conf(&path, &body).expect("rewrite runtime");
+        assert_eq!(mode_of(&runtime_dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("settings-perms");
+        let path = temp.0.join("settings.json");
+        let mut settings = Persisted::default();
+        settings.zoom = Some(1.1);
+        let body = serde_json::to_string_pretty(&settings).expect("serialize");
+
+        write_private(&path, &body).expect("write settings");
+        assert_eq!(mode_of(&path), 0o600);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
+        write_private(&path, &body).expect("rewrite settings");
+        assert_eq!(mode_of(&path), 0o600);
     }
 }
