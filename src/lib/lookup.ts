@@ -42,7 +42,7 @@ export const load_of_endpoint = (endpoint: string | null, servers: Server[]): nu
 }
 
 export const format_bytes = (bytes: number | null): string => {
-  if (bytes === null) return '—'
+  if (bytes === null) return '-'
   if (bytes < 1024) return `${bytes} B`
   const kb = bytes / 1024
   if (kb < 1024) return `${kb.toFixed(1)} KB`

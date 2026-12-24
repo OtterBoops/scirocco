@@ -7,7 +7,6 @@ use crate::wireguard::{self, PeerStats, Tools};
 pub const PIPE_NAME: &str = r"\\.\pipe\scirocco-service";
 pub const SERVICE_NAME: &str = "SciroccoService";
 pub const SERVICE_DISPLAY: &str = "Scirocco Tunnel Service";
-pub const TUNNEL_NAME: &str = crate::config::TUNNEL_NAME;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -136,7 +135,12 @@ pub fn tools_next_to(exe_dir: &Path) -> Tools {
 }
 
 pub fn service_exe_near(exe_dir: &Path) -> Option<PathBuf> {
-    let candidate = exe_dir.join("scirocco-service.exe");
+    let bin = if cfg!(windows) {
+        "scirocco-service.exe"
+    } else {
+        "scirocco-service"
+    };
+    let candidate = exe_dir.join(bin);
     if candidate.is_file() {
         Some(candidate)
     } else {
@@ -152,11 +156,13 @@ mod win {
     use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::Command;
-    use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    use windows_sys::Win32::Foundation::{LocalFree, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
@@ -178,7 +184,6 @@ mod win {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
-    static SERVICE_STATE: AtomicU32 = AtomicU32::new(SERVICE_STOPPED);
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().chain(std::iter::once(0)).collect()
@@ -304,8 +309,15 @@ mod win {
             let handle = unsafe { create_instance() };
             match handle {
                 Some(handle) => {
-                    unsafe {
-                        ConnectNamedPipe(handle, std::ptr::null_mut());
+                    let connected = unsafe {
+                        ConnectNamedPipe(handle, std::ptr::null_mut()) != 0
+                            || GetLastError() == ERROR_PIPE_CONNECTED
+                    };
+                    if !connected {
+                        unsafe {
+                            CloseHandle(handle);
+                        }
+                        continue;
                     }
                     let tools = Arc::clone(&shared);
                     let raw = handle as usize;
@@ -319,7 +331,6 @@ mod win {
     }
 
     unsafe fn report(state: u32) {
-        SERVICE_STATE.store(state, Ordering::SeqCst);
         let raw = STATUS_HANDLE.load(Ordering::SeqCst);
         if raw == 0 {
             return;
@@ -569,12 +580,6 @@ mod win {
     }
 }
 
-impl Response {
-    pub fn is_ok(&self) -> bool {
-        self.ok
-    }
-}
-
 #[cfg(windows)]
 pub use win::{
     call, elevate, install_self, restart_self, run_as_service, serve_forever, start_self, stop_self,
@@ -819,6 +824,8 @@ mod tests {
 #[cfg(target_os = "linux")]
 pub const SOCKET_PATH: &str = "/run/scirocco/service.sock";
 #[cfg(target_os = "linux")]
+pub const UNIT_NAME: &str = "scirocco.service";
+#[cfg(target_os = "linux")]
 pub const UNIT_PATH: &str = "/etc/systemd/system/scirocco.service";
 
 #[cfg(target_os = "linux")]
@@ -828,7 +835,7 @@ mod linux {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{Request, Response, SERVICE_DISPLAY, SERVICE_NAME, SOCKET_PATH, UNIT_PATH};
+    use super::{Request, Response, SERVICE_DISPLAY, SOCKET_PATH, UNIT_NAME, UNIT_PATH};
     use crate::wireguard::Tools;
 
     pub fn call(request: &Request) -> Result<Response, String> {
@@ -934,12 +941,12 @@ mod linux {
         std::fs::write(UNIT_PATH, unit)
             .map_err(|e| format!("cannot write {UNIT_PATH}: {e} (run with sudo)"))?;
         systemctl(&["daemon-reload"])?;
-        systemctl(&["enable", "--now", SERVICE_NAME])?;
+        systemctl(&["enable", "--now", UNIT_NAME])?;
         Ok(())
     }
 
     pub fn uninstall_self() -> Result<(), String> {
-        let _ = systemctl(&["disable", "--now", SERVICE_NAME]);
+        let _ = systemctl(&["disable", "--now", UNIT_NAME]);
         let _ = std::fs::remove_file(UNIT_PATH);
         let _ = systemctl(&["daemon-reload"]);
         let _ = std::fs::remove_file(SOCKET_PATH);
@@ -955,15 +962,15 @@ mod linux {
     }
 
     pub fn start_self() -> Result<(), String> {
-        systemctl(&["start", SERVICE_NAME]).map(|_| ())
+        systemctl(&["start", UNIT_NAME]).map(|_| ())
     }
 
     pub fn stop_self() -> Result<(), String> {
-        systemctl(&["stop", SERVICE_NAME]).map(|_| ())
+        systemctl(&["stop", UNIT_NAME]).map(|_| ())
     }
 
     pub fn restart_self() -> Result<(), String> {
-        systemctl(&["restart", SERVICE_NAME]).map(|_| ())
+        systemctl(&["restart", UNIT_NAME]).map(|_| ())
     }
 
     pub fn elevate(exe_dir: &Path, flag: &str) -> Result<(), String> {
@@ -992,7 +999,7 @@ mod linux {
 
         if has("--install") {
             match install_self() {
-                Ok(()) => println!("{SERVICE_NAME} installed and started"),
+                Ok(()) => println!("{UNIT_NAME} installed and started"),
                 Err(err) => {
                     eprintln!("install failed: {err}");
                     std::process::exit(1);
@@ -1002,7 +1009,7 @@ mod linux {
         }
         if has("--uninstall") {
             match uninstall_self() {
-                Ok(()) => println!("{SERVICE_NAME} removed"),
+                Ok(()) => println!("{UNIT_NAME} removed"),
                 Err(err) => {
                     eprintln!("uninstall failed: {err}");
                     std::process::exit(1);
@@ -1019,7 +1026,7 @@ mod linux {
                 restart_self()
             };
             match result {
-                Ok(()) => println!("{SERVICE_NAME} updated"),
+                Ok(()) => println!("{UNIT_NAME} updated"),
                 Err(err) => {
                     eprintln!("service control failed: {err}");
                     std::process::exit(1);

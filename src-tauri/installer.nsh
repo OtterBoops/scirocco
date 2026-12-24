@@ -7,13 +7,9 @@
   Sleep 1000
   Sleep 1000
   Sleep 1000
-  nsExec::ExecToLog 'taskkill /F /IM Scirocco.exe'
-  Pop $0
-  nsExec::ExecToLog 'taskkill /F /IM scirocco.exe'
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -Command $\"Get-Process -Name scirocco -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq '$INSTDIR\Scirocco.exe' -or $$_.Path -eq '$INSTDIR\scirocco.exe' } | Stop-Process -Force$\""
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM scirocco-service.exe'
-  Pop $0
-  nsExec::ExecToLog 'taskkill /F /IM scirocco-cli.exe'
   Pop $0
 !macroend
 
@@ -39,9 +35,9 @@
     ${If} $1 != "1"
       ReadRegStr $0 HKCU "Environment" "Path"
       ${If} $0 == ""
-        WriteRegStr HKCU "Environment" "Path" "$LOCALAPPDATA\Scirocco\bin"
+        WriteRegExpandStr HKCU "Environment" "Path" "$LOCALAPPDATA\Scirocco\bin"
       ${Else}
-        WriteRegStr HKCU "Environment" "Path" "$0;$LOCALAPPDATA\Scirocco\bin"
+        WriteRegExpandStr HKCU "Environment" "Path" "$0;$LOCALAPPDATA\Scirocco\bin"
       ${EndIf}
       WriteRegStr HKCU "Software\Scirocco" "CliOnPath" "1"
       SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=2000
@@ -57,5 +53,8 @@
   Delete "$LOCALAPPDATA\Scirocco\bin\scirocco.exe"
   RMDir "$LOCALAPPDATA\Scirocco\bin"
   RMDir "$LOCALAPPDATA\Scirocco"
+  nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -Command $\"$$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $$true); if ($$k) { $$p = $$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$t = '$LOCALAPPDATA\Scirocco\bin'.TrimEnd('\'); $$parts = ($$p -split ';') | Where-Object { $$_ -and $$_.TrimEnd('\') -ine $$t }; $$k.SetValue('Path', ($$parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString); $$k.Close() }$\""
+  Pop $0
   DeleteRegValue HKCU "Software\Scirocco" "CliOnPath"
+  SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=2000
 !macroend

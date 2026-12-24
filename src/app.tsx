@@ -6,7 +6,7 @@ import { Sidebar } from './components/Sidebar'
 import { StatusPanel } from './components/StatusPanel'
 import type { ThroughputSample } from './components/ThroughputChart'
 import * as api from './lib/api'
-import { country_of_endpoint, load_of_endpoint } from './lib/lookup'
+import { country_of_endpoint } from './lib/lookup'
 import type {
   EnvInfo,
   FastestPick,
@@ -171,6 +171,14 @@ export const App = () => {
         void apply_zoom(1)
         return
       }
+      const target = event.target as HTMLElement | null
+      const editable =
+        target !== null &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      if (editable) return
       if (key === 'b') {
         event.preventDefault()
         set_rail_expanded((expanded) => !expanded)
@@ -265,30 +273,36 @@ export const App = () => {
   }
 
   const pick_conf = async () => {
-    const file = await open({
-      multiple: false,
-      directory: false,
-      filters: [{ name: 'WireGuard config', extensions: ['conf'] }],
-    })
-    if (typeof file === 'string') await import_conf(file)
+    try {
+      const file = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'WireGuard config', extensions: ['conf'] }],
+      })
+      if (typeof file === 'string') await import_conf(file)
+    } catch (e) {
+      set_error(String(e))
+    }
   }
 
   const save_credentials = async (
     private_key: string,
-    preshared_key: string,
+    preshared_key: string | null,
     address: string,
-  ) => {
+  ): Promise<boolean> => {
     set_busy(true)
     try {
       set_settings(
         await api.saveWgCredentials(
           private_key.length > 0 ? private_key : null,
-          preshared_key.length > 0 ? preshared_key : null,
+          preshared_key,
           address,
         ),
       )
+      return true
     } catch (e) {
       set_error(String(e))
+      return false
     } finally {
       set_busy(false)
     }
@@ -364,17 +378,6 @@ export const App = () => {
     }
   }
 
-  const enable_service = async () => {
-    set_busy(true)
-    try {
-      set_env(await api.installService())
-    } catch (e) {
-      set_error(String(e))
-    } finally {
-      set_busy(false)
-    }
-  }
-
   const candidates = useMemo(() => {
     const seen = new Set<string>()
     for (const preset of settings?.presets ?? []) seen.add(preset.endpoint)
@@ -420,7 +423,6 @@ export const App = () => {
   const active = selection ?? null
   const endpoint = snapshot.endpoint ?? active?.endpoint ?? null
   const country = country_of_endpoint(endpoint, servers)
-  const load = load_of_endpoint(endpoint, servers) ?? active?.load ?? null
   const connected = snapshot.state === 'connected'
 
   const wash = connected
@@ -472,15 +474,14 @@ export const App = () => {
             env={env}
             settings={settings}
             country={country}
-            load={load}
             samples={samples}
             busy={busy}
             on_connect={() => (active ? void run_connect(active) : void quick_connect())}
             on_disconnect={() => void run_disconnect()}
-            on_enable_service={() => void enable_service()}
+            on_enable_service={() => void service_control('install')}
             on_import={() => void pick_conf()}
             on_save={(private_key, preshared_key, address) =>
-              void save_credentials(private_key, preshared_key, address)
+              save_credentials(private_key, preshared_key, address)
             }
             on_zoom={(factor) => void apply_zoom(factor)}
             on_autostart={(enabled) => void toggle_autostart(enabled)}

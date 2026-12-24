@@ -35,15 +35,20 @@ impl Tools {
             roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources"));
         }
 
-        let wireguard =
-            first_existing(&roots, "wireguard.exe").or_else(|| program_files("wireguard.exe"));
-
-        let wg = wireguard
-            .as_deref()
-            .and_then(|host| host.parent().map(|dir| dir.join("wg.exe")))
-            .filter(|candidate| candidate.is_file())
-            .or_else(|| first_existing(&roots, "wg.exe"))
-            .or_else(|| program_files("wg.exe"));
+        let (wireguard, wg) = if cfg!(windows) {
+            let wireguard =
+                first_existing(&roots, "wireguard.exe").or_else(|| program_files("wireguard.exe"));
+            let wg = wireguard
+                .as_deref()
+                .and_then(|host| host.parent().map(|dir| dir.join("wg.exe")))
+                .filter(|candidate| candidate.is_file())
+                .or_else(|| first_existing(&roots, "wg.exe"))
+                .or_else(|| program_files("wg.exe"));
+            (wireguard, wg)
+        } else {
+            let wg = first_existing(&roots, "wg").or_else(|| search_path("wg"));
+            (None, wg)
+        };
 
         let wg_quick = first_existing(&roots, "wg-quick").or_else(|| search_path("wg-quick"));
 
@@ -51,14 +56,6 @@ impl Tools {
             wireguard,
             wg,
             wg_quick,
-        }
-    }
-
-    pub fn ready(&self) -> bool {
-        if cfg!(windows) {
-            self.wireguard.is_some() && self.wg.is_some()
-        } else {
-            self.wg.is_some() && self.wg_quick.is_some()
         }
     }
 }
@@ -141,7 +138,7 @@ pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
     let wg_quick = tools
         .wg_quick
         .as_deref()
-        .ok_or_else(|| "wg-quick was not found on PATH — install wireguard-tools.".to_string())?;
+        .ok_or_else(|| "wg-quick was not found on PATH - install wireguard-tools.".to_string())?;
 
     let name = crate::config::TUNNEL_NAME;
     let target = Path::new("/etc/wireguard").join(format!("{name}.conf"));
@@ -172,7 +169,7 @@ pub fn uninstall(tools: &Tools, name: &str) -> Result<(), String> {
     let wg_quick = tools
         .wg_quick
         .as_deref()
-        .ok_or_else(|| "wg-quick was not found on PATH — install wireguard-tools.".to_string())?;
+        .ok_or_else(|| "wg-quick was not found on PATH - install wireguard-tools.".to_string())?;
     run(wg_quick, &["down", name])
         .map(|_| ())
         .map_err(|e| format!("Could not bring {name} down: {e}"))
@@ -188,11 +185,16 @@ pub fn uninstall(tools: &Tools, name: &str) -> Result<(), String> {
         .map_err(|e| format!("Could not remove the tunnel service: {e}"))
 }
 
+fn missing_wg_error() -> String {
+    if cfg!(windows) {
+        "wg.exe was not found next to wireguard.exe or in Program Files.".to_string()
+    } else {
+        "wg was not found on PATH - install wireguard-tools.".to_string()
+    }
+}
+
 pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> Result<(), String> {
-    let exe = tools
-        .wg
-        .as_deref()
-        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
+    let exe = tools.wg.as_deref().ok_or_else(missing_wg_error)?;
 
     if name.trim().is_empty() || pubkey.trim().is_empty() || endpoint.trim().is_empty() {
         return Err("set needs a tunnel name, a peer key and an endpoint".into());
@@ -207,10 +209,7 @@ pub fn set_endpoint(tools: &Tools, name: &str, pubkey: &str, endpoint: &str) -> 
 }
 
 pub fn show(tools: &Tools, name: &str) -> Result<PeerStats, String> {
-    let exe = tools
-        .wg
-        .as_deref()
-        .ok_or_else(|| "wg.exe was not found next to wireguard.exe or in Program Files.".to_string())?;
+    let exe = tools.wg.as_deref().ok_or_else(missing_wg_error)?;
     let dump = run(exe, &["show", name, "dump"])?;
     Ok(parse_dump(&dump))
 }
@@ -271,7 +270,15 @@ pub fn is_elevated() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn is_elevated() -> bool {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() == 0 }
+}
+
+#[cfg(all(not(windows), not(unix)))]
 pub fn is_elevated() -> bool {
     false
 }
@@ -280,11 +287,28 @@ pub fn is_elevated() -> bool {
 mod tests {
     use super::*;
 
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("scirocco-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn resolves_the_first_root_that_holds_the_binary() {
-        let base = std::env::temp_dir().join(format!("scirocco-tools-{}", std::process::id()));
-        let empty = base.join("empty");
-        let staged = base.join("staged");
+        let base = TempDir::new("tools");
+        let empty = base.0.join("empty");
+        let staged = base.0.join("staged");
         std::fs::create_dir_all(&empty).expect("mkdir");
         std::fs::create_dir_all(staged.join("resources")).expect("mkdir");
         std::fs::write(staged.join("resources").join("wireguard.exe"), b"stub").expect("write");
@@ -294,20 +318,21 @@ mod tests {
         assert_eq!(found, staged.join("resources").join("wireguard.exe"));
         assert!(first_existing(&roots, "wg.exe").is_none());
 
-        let tools = Tools::resolve(Some(&staged));
-        assert_eq!(
-            tools.wireguard.as_deref(),
-            Some(staged.join("resources").join("wireguard.exe").as_path())
-        );
-
-        std::fs::remove_dir_all(&base).ok();
+        #[cfg(windows)]
+        {
+            let tools = Tools::resolve(Some(&staged));
+            assert_eq!(
+                tools.wireguard.as_deref(),
+                Some(staged.join("resources").join("wireguard.exe").as_path())
+            );
+        }
     }
 
     #[test]
     fn set_endpoint_refuses_without_wg() {
         let tools = Tools::default();
         let err = set_endpoint(&tools, "scirocco", "key", "1.2.3.4:1637").unwrap_err();
-        assert!(err.contains("wg.exe"), "{err}");
+        assert!(err.contains("wg"), "{err}");
     }
 
     #[test]
@@ -360,26 +385,6 @@ mod tests {
             ..Default::default()
         };
         assert!(handshake_age(&recent).unwrap() < 5);
-    }
-
-    #[cfg(target_os = "linux")]
-    struct TempDir(PathBuf);
-
-    #[cfg(target_os = "linux")]
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("scirocco-{name}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).expect("create temp dir");
-            Self(dir)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
     }
 
     #[cfg(target_os = "linux")]

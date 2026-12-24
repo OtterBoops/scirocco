@@ -202,8 +202,8 @@ export const Sidebar = (props: SidebarProps) => {
     },
     {
       label: 'WireGuard',
-      value: file_name(env?.wireguard_exe) ?? 'Not found',
-      tone: env?.wireguard_exe ? 'text-text' : 'text-bad',
+      value: file_name(env?.wireguard_exe ?? env?.wg_exe) ?? 'Not found',
+      tone: env?.wireguard_exe || env?.wg_exe ? 'text-text' : 'text-bad',
     },
     { label: 'Elevated', value: env?.elevated ? 'yes' : 'no', tone: 'text-text' },
     { label: 'Tunnel', value: 'scirocco', tone: 'text-text' },
@@ -219,23 +219,25 @@ export const Sidebar = (props: SidebarProps) => {
         <span class="ml-auto font-mono text-[11px] tabular-nums text-dim">{servers.length}</span>
       </div>
 
-      <div class="px-3">
-        <div class="relative">
-          <span class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-dim">
-            <SearchIcon />
-          </span>
-          <input
-            ref={search_ref}
-            value={query}
-            onInput={(event) => setQuery(event.currentTarget.value)}
-            placeholder="Search servers…"
-            class="w-full rounded-lg border border-white/[0.07] bg-card py-1.5 pl-7 pr-12 text-[13px] text-text placeholder:text-dim focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/25"
-          />
-          <kbd class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded border border-white/[0.08] px-1 py-px font-mono text-[10px] text-dim">
-            Ctrl+F
-          </kbd>
+      {tab === 'countries' && (
+        <div class="px-3">
+          <div class="relative">
+            <span class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-dim">
+              <SearchIcon />
+            </span>
+            <input
+              ref={search_ref}
+              value={query}
+              onInput={(event) => setQuery(event.currentTarget.value)}
+              placeholder="Search servers…"
+              class="w-full rounded-lg border border-white/[0.07] bg-card py-1.5 pl-7 pr-12 text-[13px] text-text placeholder:text-dim focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/25"
+            />
+            <kbd class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 rounded border border-white/[0.08] px-1 py-px font-mono text-[10px] text-dim">
+              Ctrl+F
+            </kbd>
+          </div>
         </div>
-      </div>
+      )}
 
       <div class="mt-2.5 min-h-0 flex-1 overflow-y-auto px-3 pb-2 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
         {tab === 'pinned' && (
@@ -243,8 +245,8 @@ export const Sidebar = (props: SidebarProps) => {
             <button
               type="button"
               onClick={() => on_quick_connect()}
-              disabled={busy}
-              class="group flex w-full items-center gap-2.5 rounded-xl border border-white/[0.07] bg-card px-3 py-2.5 text-left transition-colors hover:border-accent/40 disabled:opacity-50"
+              disabled={busy || fastest === null}
+              class="group flex w-full items-center gap-2.5 rounded-xl border border-white/[0.07] bg-card px-3 py-2.5 text-left transition-colors hover:border-accent/40 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <span class="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-accent/12 text-accent">
                 <BoltIcon />

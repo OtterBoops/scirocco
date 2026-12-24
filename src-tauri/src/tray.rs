@@ -107,7 +107,7 @@ pub fn refresh(app: &AppHandle, state: &str, label: Option<&str>) -> tauri::Resu
     if let Some(tray) = app.tray_by_id("main") {
         let menu = build_menu(app, &config::presets(app), state, label)?;
         tray.set_menu(Some(menu))?;
-        let _ = tray.set_tooltip(Some(format!("Scirocco — {}", status_text(state, label))));
+        let _ = tray.set_tooltip(Some(format!("Scirocco - {}", status_text(state, label))));
     }
     Ok(())
 }
@@ -116,7 +116,7 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let menu = build_menu(app, &config::presets(app), "disconnected", None)?;
 
     let mut builder =
-        TrayIconBuilder::with_id("main").tooltip(format!("Scirocco — {}", status_text("disconnected", None)));
+        TrayIconBuilder::with_id("main").tooltip(format!("Scirocco - {}", status_text("disconnected", None)));
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
@@ -189,8 +189,8 @@ mod tests {
             "Connected (Switzerland)"
         );
         assert_eq!(
-            format!("Scirocco — {}", status_text("connected", Some("Ain"))),
-            "Scirocco — Connected (Ain)"
+            format!("Scirocco - {}", status_text("connected", Some("Ain"))),
+            "Scirocco - Connected (Ain)"
         );
     }
 

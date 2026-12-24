@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-// Silent in-place upgrade: build the NSIS bundle, run it with /S, relaunch the app.
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';

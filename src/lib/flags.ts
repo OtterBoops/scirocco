@@ -154,5 +154,3 @@ export const flag_for = (code: string | null | undefined): FlagSpec | null => {
   const key = flag_code(code)
   return key ? FLAGS[key.toLowerCase()] ?? null : null
 }
-
-export const has_flag = (code: string | null | undefined): boolean => flag_for(code) !== null

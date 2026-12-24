@@ -91,13 +91,11 @@ jobs:
       - name: Stage sidecar binaries
         run: node scripts/stage-service.mjs
 
-      - name: Build app and bundles
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Build app and bundles (unsigned fallback)
+        if: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY == '' }}
         run: npm run tauri build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
-      - name: Upload builds to draft release
+      - name: Build and upload to draft release
         if: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         uses: tauri-apps/tauri-action@v0
         env:

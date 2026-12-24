@@ -14,7 +14,6 @@ export const snapshot = () => invoke<TunnelSnapshot>('get_snapshot')
 export const connect = (endpoint: string, label: string, region: string) =>
   invoke<TunnelSnapshot>('connect', { endpoint, label, region })
 export const disconnect = () => invoke<TunnelSnapshot>('disconnect')
-export const installService = () => invoke<EnvInfo>('install_service')
 export const addPreset = (preset: Preset) => invoke<Settings>('add_preset', { preset })
 export const removePreset = (id: string) => invoke<Settings>('remove_preset', { id })
 export const quitApp = () => invoke<void>('quit_app')

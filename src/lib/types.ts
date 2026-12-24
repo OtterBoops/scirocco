@@ -115,14 +115,13 @@ export interface StatusPanelProps {
   env: EnvInfo | null
   settings: Settings | null
   country: string | null
-  load: number | null
   samples: ThroughputSample[]
   busy: boolean
   on_connect: () => void
   on_disconnect: () => void
   on_enable_service: () => void
   on_import: () => void
-  on_save: (private_key: string, preshared_key: string, address: string) => void
+  on_save: (private_key: string, preshared_key: string | null, address: string) => Promise<boolean>
   on_zoom: (factor: number) => void
   on_autostart: (enabled: boolean) => void
   on_launch_prefs: (start_minimized: boolean, auto_connect: boolean) => void
@@ -136,5 +135,5 @@ export interface TemplatePickerProps {
   settings: Settings | null
   busy: boolean
   on_import: () => void
-  on_save: (private_key: string, preshared_key: string, address: string) => void
+  on_save: (private_key: string, preshared_key: string | null, address: string) => Promise<boolean>
 }

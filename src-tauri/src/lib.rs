@@ -96,10 +96,6 @@ fn refresh_tray(app: &AppHandle) {
     }
 }
 
-fn endpoint_of(endpoint: &str) -> String {
-    endpoint.trim().to_string()
-}
-
 fn tools(app: &AppHandle) -> Tools {
     let root = app.path().resource_dir().ok();
     Tools::resolve(root.as_deref())
@@ -149,11 +145,11 @@ fn set_endpoint_via(tools: &Tools, pubkey: &str, endpoint: &str) -> Result<(), S
     Err(NO_BACKEND.into())
 }
 
-fn spawn_ip_lookup(app: AppHandle, generation: u64) {
+fn spawn_ip_lookup(app: AppHandle, generation: u64, initial_delay_ms: u64) {
     tauri::async_runtime::spawn(async move {
-        for delay_ms in [0u64, 1000, 2000, 3000] {
+        for delay_ms in [initial_delay_ms, 1000, 2000, 3000] {
             if delay_ms > 0 {
-                tokio_sleep(delay_ms).await;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             if app.state::<ClientState>().generation() != generation {
                 return;
@@ -198,14 +194,14 @@ async fn connect_inner(
     label: String,
     region: String,
 ) -> TunnelSnapshot {
-    let endpoint = match config::validate_endpoint(&endpoint) {
-        Ok(value) => endpoint_of(&value),
-        Err(err) => return fail(&app, err),
-    };
-
     let state = app.state::<ClientState>();
     let _transition = state.transition.lock().await;
     let generation = state.next_generation();
+
+    let endpoint = match config::validate_endpoint(&endpoint) {
+        Ok(value) => value,
+        Err(err) => return fail(&app, err),
+    };
 
     let profile = match config::profile(&app) {
         Some(profile) if profile.ready() => profile,
@@ -275,7 +271,7 @@ async fn connect_inner(
                 });
                 let snapshot = state.snapshot();
                 emit(&app, &snapshot);
-                spawn_ip_lookup(app.clone(), generation);
+                spawn_ip_lookup(app.clone(), generation, 500);
                 return snapshot;
             }
         }
@@ -298,7 +294,7 @@ async fn connect_inner(
 
     let mut up = false;
     for _ in 0..8 {
-        tokio_sleep(250).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         let worker = app.clone();
         if let Ok(Ok(_)) = tauri::async_runtime::spawn_blocking(move || {
             tunnel_stats(&tools(&worker), config::TUNNEL_NAME)
@@ -325,15 +321,9 @@ async fn connect_inner(
     });
     let snapshot = state.snapshot();
     emit(&app, &snapshot);
-    spawn_ip_lookup(app.clone(), generation);
+    spawn_ip_lookup(app.clone(), generation, 0);
 
     snapshot
-}
-
-async fn tokio_sleep(ms: u64) {
-    tauri::async_runtime::spawn_blocking(move || std::thread::sleep(Duration::from_millis(ms)))
-        .await
-        .ok();
 }
 
 fn fail_state(state: &ClientState, message: String) -> TunnelSnapshot {
@@ -382,7 +372,7 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
             });
             let snapshot = state.snapshot();
             emit(&app, &snapshot);
-            spawn_ip_lookup(app.clone(), generation);
+            spawn_ip_lookup(app.clone(), generation, 0);
             snapshot
         }
         Err(err) => fail(&app, err),
@@ -484,8 +474,13 @@ fn save_wg_credentials(
     if let Some(key) = private_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
         profile.private_key = key;
     }
-    if let Some(key) = preshared_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
-        profile.preshared_key = Some(key);
+    if let Some(raw) = preshared_key {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            profile.preshared_key = None;
+        } else {
+            profile.preshared_key = Some(trimmed.to_string());
+        }
     }
     profile.address = address;
 
@@ -644,7 +639,7 @@ async fn control_service(app: AppHandle, action: String) -> Result<EnvInfo, Stri
         if service::ping() == expect_running {
             break;
         }
-        tokio_sleep(250).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     Ok(get_env(app))
@@ -653,7 +648,7 @@ async fn control_service(app: AppHandle, action: String) -> Result<EnvInfo, Stri
 #[tauri::command]
 async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
-    let mut snapshot = state.snapshot();
+    let gen_before = state.generation();
 
     let worker = app.clone();
     let probe = tauri::async_runtime::spawn_blocking(move || {
@@ -664,37 +659,45 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
 
     match probe {
         Ok(stats) => {
-            if matches!(snapshot.state.as_str(), "disconnected" | "error") {
-                let generation = state.next_generation();
-                state.update(|rt| {
+            let mut transitioned = None;
+            state.update(|rt| {
+                let idle = rt.state.is_empty()
+                    || matches!(rt.state.as_str(), "disconnected" | "error");
+                if rt.generation == gen_before && idle {
+                    rt.generation = rt.generation.wrapping_add(1);
                     rt.state = "connected".into();
                     rt.error = None;
-                });
-                snapshot.state = "connected".into();
-                snapshot.error = None;
+                    transitioned = Some(rt.generation);
+                }
+            });
+            let mut snapshot = state.snapshot();
+            if let Some(generation) = transitioned {
                 refresh_tray(&app);
-                spawn_ip_lookup(app.clone(), generation);
+                spawn_ip_lookup(app.clone(), generation, 0);
             }
             snapshot.handshake_age_secs = wireguard::handshake_age(&stats);
             snapshot.rx_bytes = Some(stats.rx_bytes);
             snapshot.tx_bytes = Some(stats.tx_bytes);
+            snapshot
         }
         Err(_) => {
-            if snapshot.state == "connected" {
-                let generation = state.next_generation();
-                state.update(|rt| {
+            let mut transitioned = None;
+            state.update(|rt| {
+                if rt.generation == gen_before && rt.state == "connected" {
+                    rt.generation = rt.generation.wrapping_add(1);
                     rt.state = "disconnected".into();
                     rt.public_ip = None;
-                });
-                snapshot.state = "disconnected".into();
-                snapshot.public_ip = None;
+                    transitioned = Some(rt.generation);
+                }
+            });
+            let snapshot = state.snapshot();
+            if let Some(generation) = transitioned {
                 refresh_tray(&app);
-                spawn_ip_lookup(app.clone(), generation);
+                spawn_ip_lookup(app.clone(), generation, 0);
             }
+            snapshot
         }
     }
-
-    snapshot
 }
 
 #[tauri::command]
@@ -705,11 +708,6 @@ async fn connect(app: AppHandle, endpoint: String, label: String, region: String
 #[tauri::command]
 async fn disconnect(app: AppHandle) -> TunnelSnapshot {
     disconnect_inner(app).await
-}
-
-#[tauri::command]
-async fn quick_connect(app: AppHandle) -> TunnelSnapshot {
-    quick_connect_inner(app).await
 }
 
 pub(crate) async fn quit_inner(app: AppHandle) {
@@ -767,13 +765,12 @@ pub fn run() {
             get_snapshot,
             connect,
             disconnect,
-            quick_connect,
             quit_app
         ])
         .setup(|app| {
             tray::init(app.handle())?;
             refresh_tray(app.handle());
-            spawn_ip_lookup(app.handle().clone(), app.state::<ClientState>().generation());
+            spawn_ip_lookup(app.handle().clone(), app.state::<ClientState>().generation(), 0);
 
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_zoom(config::zoom(app.handle()));

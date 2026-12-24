@@ -64,7 +64,7 @@ fn status(rest: &[String]) -> i32 {
     println!("tunnel    {}", value.tunnel);
     match value.handshake_age_secs {
         Some(age) => println!("handshake {age}s ago"),
-        None => println!("handshake —"),
+        None => println!("handshake -"),
     }
     println!("rx        {} bytes", value.rx_bytes);
     println!("tx        {} bytes", value.tx_bytes);
@@ -134,16 +134,23 @@ fn find_installer() -> Option<PathBuf> {
     let mut dir = exe.parent()?.to_path_buf();
     for _ in 0..2 {
         if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut candidates: Vec<PathBuf> = entries
+            let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| {
                     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     name.starts_with("Scirocco_") && name.ends_with("-setup.exe")
                 })
+                .map(|path| {
+                    let mtime = path
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    (mtime, path)
+                })
                 .collect();
-            candidates.sort();
-            if let Some(found) = candidates.pop() {
+            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if let Some((_, found)) = candidates.pop() {
                 return Some(found);
             }
         }
@@ -161,7 +168,7 @@ fn upgrade(rest: &[String]) -> i32 {
         None => match find_installer() {
             Some(path) => path,
             None => {
-                eprintln!("no Scirocco setup found next to this binary — pass the path explicitly");
+                eprintln!("no Scirocco setup found next to this binary - pass the path explicitly");
                 return 1;
             }
         },

@@ -10,7 +10,7 @@ const WINDOWS = [2, 5, 10]
 const SAMPLES_PER_MINUTE = 30
 
 const format_age = (secs: number | null) => {
-  if (secs === null) return '—'
+  if (secs === null) return '-'
   const whole = Math.max(0, Math.floor(secs))
   if (whole < 60) return `${whole}s ago`
   const mins = Math.floor(whole / 60)
@@ -95,7 +95,8 @@ const SettingsView = (props: StatusPanelProps) => {
     checking_update,
     on_service_control,
   } = props
-  const needs_service = env !== null && env.wireguard_exe !== null && !env.service_running && !env.elevated
+  const has_wireguard = env !== null && (env.wireguard_exe !== null || env.wg_exe !== null)
+  const needs_service = has_wireguard && !env.service_running && !env.elevated
   const current_zoom = settings?.zoom ?? 1
 
   return (
@@ -201,7 +202,7 @@ const SettingsView = (props: StatusPanelProps) => {
           {env === null
             ? 'Checking…'
             : env.service_running
-              ? 'SciroccoService is running — connects never prompt for UAC.'
+              ? 'SciroccoService is running - connects never prompt for UAC.'
               : env.elevated
                 ? 'Not registered, but this app is elevated so it can drive WireGuard directly.'
                 : 'Not registered. One UAC prompt installs it for good.'}
@@ -278,9 +279,11 @@ export const StatusPanel = (props: StatusPanelProps) => {
   }, [connected])
 
   useEffect(() => {
+    if (!connected && snapshot.state !== 'connecting') return
+    set_now(Date.now())
     const id = window.setInterval(() => set_now(Date.now()), 1000)
     return () => window.clearInterval(id)
-  }, [])
+  }, [connected, snapshot.state])
 
   if (tab === 'settings') return <SettingsView {...props} />
 
@@ -314,10 +317,14 @@ export const StatusPanel = (props: StatusPanelProps) => {
         ? 'Disconnect'
         : 'Connect'
 
-  const endpoint = snapshot.endpoint ?? target?.endpoint ?? '—'
+  const active_endpoint = snapshot.endpoint ?? target?.endpoint ?? null
+  const endpoint = active_endpoint ?? '-'
+  const port_match = active_endpoint?.match(/:(\d+)$/)
+  const protocol_label = port_match ? `WireGuard · UDP ${port_match[1]}` : 'WireGuard'
   const needs_template = settings !== null && !settings.profile_ready
-  const needs_service = env !== null && env.wireguard_exe !== null && !env.service_running && !env.elevated
-  const missing_wireguard = env !== null && env.wireguard_exe === null
+  const has_wireguard = env !== null && (env.wireguard_exe !== null || env.wg_exe !== null)
+  const needs_service = has_wireguard && !env.service_running && !env.elevated
+  const missing_wireguard = env !== null && !has_wireguard
 
   return (
     <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
@@ -413,11 +420,11 @@ export const StatusPanel = (props: StatusPanelProps) => {
       <div class="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
         <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
           <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Public IP</div>
-          <div class="mt-1 truncate font-mono text-[13px] tabular-nums text-text">{snapshot.public_ip ?? '—'}</div>
+          <div class="mt-1 truncate font-mono text-[13px] tabular-nums text-text">{snapshot.public_ip ?? '-'}</div>
         </div>
         <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
           <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Protocol</div>
-          <div class="mt-1 truncate text-[13px] text-text">WireGuard · UDP 1637</div>
+          <div class="mt-1 truncate text-[13px] text-text">{protocol_label}</div>
         </div>
         <div class="rounded-xl border border-white/[0.06] bg-card px-3.5 py-2.5">
           <div class="text-[10px] uppercase tracking-[0.14em] text-dim">Handshake</div>

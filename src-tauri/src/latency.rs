@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::time::Duration;
 
@@ -123,9 +123,10 @@ fn probe(endpoint: &str) -> Option<u32> {
 
 pub fn measure(endpoints: &[String]) -> HashMap<String, u32> {
     let mut results = HashMap::new();
+    let mut seen = HashSet::new();
     let mut unique: Vec<String> = Vec::new();
     for endpoint in endpoints {
-        if !endpoint.trim().is_empty() && !unique.iter().any(|seen| seen == endpoint) {
+        if !endpoint.trim().is_empty() && seen.insert(endpoint.as_str()) {
             unique.push(endpoint.clone());
         }
     }
@@ -149,7 +150,6 @@ pub fn measure(endpoints: &[String]) -> HashMap<String, u32> {
         }
     }
 
-    let _ = Duration::from_millis(TIMEOUT_MS as u64);
     results
 }
 

@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
@@ -7,6 +9,9 @@ use crate::model::{Preset, Target, WgProfile};
 
 pub const TUNNEL_NAME: &str = "scirocco";
 const DEFAULT_TEMPLATE_FILE: &str = "AirVPN_All-servers_UDP-1637-Entry3.conf";
+
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Persisted {
@@ -43,9 +48,9 @@ pub fn last_target(app: &AppHandle) -> Option<Target> {
 }
 
 pub fn save_last_target(app: &AppHandle, target: Option<Target>) -> Result<(), String> {
-    let mut current = load(app);
-    current.last_target = target;
-    save(app, &current)
+    update_settings(app, |current| {
+        current.last_target = target;
+    })
 }
 
 pub fn start_minimized(app: &AppHandle) -> bool {
@@ -61,10 +66,10 @@ pub fn save_launch_prefs(
     start_minimized: bool,
     auto_connect: bool,
 ) -> Result<(), String> {
-    let mut current = load(app);
-    current.start_minimized = start_minimized;
-    current.auto_connect = auto_connect;
-    save(app, &current)
+    update_settings(app, |current| {
+        current.start_minimized = start_minimized;
+        current.auto_connect = auto_connect;
+    })
 }
 
 pub fn zoom(app: &AppHandle) -> f64 {
@@ -73,9 +78,9 @@ pub fn zoom(app: &AppHandle) -> f64 {
 
 pub fn save_zoom(app: &AppHandle, factor: f64) -> Result<f64, String> {
     let value = clamp_zoom(factor);
-    let mut current = load(app);
-    current.zoom = Some(value);
-    save(app, &current)?;
+    update_settings(app, |current| {
+        current.zoom = Some(value);
+    })?;
     Ok(value)
 }
 
@@ -102,6 +107,11 @@ pub fn load(app: &AppHandle) -> Persisted {
 }
 
 fn load_from(path: &Path) -> Persisted {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_from_unlocked(path)
+}
+
+fn load_from_unlocked(path: &Path) -> Persisted {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Persisted::default(),
@@ -171,7 +181,8 @@ fn temp_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "settings.json".into());
-    path.with_file_name(format!("{name}.tmp.{}", std::process::id()))
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()))
 }
 
 #[cfg(unix)]
@@ -200,6 +211,19 @@ pub fn save(app: &AppHandle, value: &Persisted) -> Result<(), String> {
 }
 
 fn save_to(path: &Path, value: &Persisted) -> Result<(), String> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_to_unlocked(path, value)
+}
+
+fn update_settings(app: &AppHandle, f: impl FnOnce(&mut Persisted)) -> Result<(), String> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = settings_file(app);
+    let mut current = load_from_unlocked(&path);
+    f(&mut current);
+    save_to_unlocked(&path, &current)
+}
+
+fn save_to_unlocked(path: &Path, value: &Persisted) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create config dir: {e}"))?;
     }
@@ -233,9 +257,9 @@ pub fn presets(app: &AppHandle) -> Vec<Preset> {
 }
 
 pub fn save_presets(app: &AppHandle, presets: Vec<Preset>) -> Result<(), String> {
-    let mut current = load(app);
-    current.presets = Some(presets);
-    save(app, &current)
+    update_settings(app, |current| {
+        current.presets = Some(presets);
+    })
 }
 
 pub fn sanitize_presets(presets: Vec<Preset>) -> Result<Vec<Preset>, String> {
@@ -269,13 +293,16 @@ pub fn sanitize_presets(presets: Vec<Preset>) -> Result<Vec<Preset>, String> {
 }
 
 pub fn profile(app: &AppHandle) -> Option<WgProfile> {
-    let stored = load(app);
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = settings_file(app);
+    let mut stored = load_from_unlocked(&path);
     if let Some(profile) = stored.profile {
         return Some(profile);
     }
 
     let migrated = migrate_from_template(&stored)?;
-    let _ = save_profile(app, migrated.clone());
+    stored.profile = Some(migrated.clone());
+    let _ = save_to_unlocked(&path, &stored);
     Some(migrated)
 }
 
@@ -294,10 +321,33 @@ fn migrate_from_template(stored: &Persisted) -> Option<WgProfile> {
     parse_conf(&text).ok()
 }
 
+fn check_no_control_chars(label: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!("{label} contains invalid control characters"));
+    }
+    Ok(())
+}
+
+pub fn validate_profile(profile: &WgProfile) -> Result<(), String> {
+    check_no_control_chars("PrivateKey", &profile.private_key)?;
+    check_no_control_chars("Address", &profile.address)?;
+    if let Some(psk) = profile.preshared_key.as_deref() {
+        check_no_control_chars("PresharedKey", psk)?;
+    }
+    if let Some(pubkey) = profile.public_key.as_deref() {
+        check_no_control_chars("PublicKey", pubkey)?;
+    }
+    if let Some(dns) = profile.dns.as_deref() {
+        check_no_control_chars("DNS", dns)?;
+    }
+    Ok(())
+}
+
 pub fn save_profile(app: &AppHandle, profile: WgProfile) -> Result<(), String> {
-    let mut current = load(app);
-    current.profile = Some(profile);
-    save(app, &current)
+    validate_profile(&profile)?;
+    update_settings(app, |current| {
+        current.profile = Some(profile);
+    })
 }
 
 pub fn runtime_conf_path(app: &AppHandle) -> PathBuf {
@@ -370,7 +420,7 @@ pub fn parse_conf(text: &str) -> Result<WgProfile, String> {
         return Err("The address must include a prefix length, e.g. 10.0.0.2/32".into());
     }
 
-    Ok(WgProfile {
+    let profile = WgProfile {
         private_key,
         preshared_key,
         address,
@@ -378,10 +428,15 @@ pub fn parse_conf(text: &str) -> Result<WgProfile, String> {
         dns,
         mtu,
         keepalive,
-    })
+    };
+    validate_profile(&profile)?;
+    Ok(profile)
 }
 
-pub fn render_conf(profile: &WgProfile, endpoint: &str) -> String {
+pub fn render_conf(profile: &WgProfile, endpoint: &str) -> Result<String, String> {
+    validate_profile(profile)?;
+    let endpoint = validate_endpoint(endpoint)?;
+
     let public_key = profile
         .public_key
         .as_deref()
@@ -404,23 +459,27 @@ pub fn render_conf(profile: &WgProfile, endpoint: &str) -> String {
     out.push_str(&format!("Endpoint = {endpoint}\n"));
     out.push_str(&format!("AllowedIPs = {}\n", crate::model::AIRVPN_ALLOWED_IPS));
     out.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
-    out
+    Ok(out)
 }
 
 pub fn fingerprint(profile: &WgProfile) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for part in [&profile.private_key, &profile.address] {
-        for byte in part.as_bytes() {
+    let mut mix = |bytes: &[u8]| {
+        for byte in bytes {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-    }
-    for part in [profile.preshared_key.as_deref(), profile.public_key.as_deref()] {
-        for byte in part.unwrap_or("").as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+
+    mix(profile.private_key.as_bytes());
+    mix(profile.address.as_bytes());
+    mix(profile.preshared_key.as_deref().unwrap_or("").as_bytes());
+    mix(profile.public_key.as_deref().unwrap_or("").as_bytes());
+    mix(profile.dns.as_deref().unwrap_or("").as_bytes());
+    mix(&profile.mtu.unwrap_or(0).to_le_bytes());
+    mix(&profile.keepalive.unwrap_or(0).to_le_bytes());
     format!("{hash:016x}")
 }
 
@@ -429,7 +488,7 @@ pub fn write_runtime(
     profile: &WgProfile,
     endpoint: &str,
 ) -> Result<PathBuf, String> {
-    let body = render_conf(profile, endpoint);
+    let body = render_conf(profile, endpoint)?;
     let path = runtime_conf_path(app);
     write_runtime_conf(&path, &body)?;
     Ok(path)
@@ -494,7 +553,7 @@ mod tests {
             address: "10.0.0.2/32".into(),
             ..Default::default()
         };
-        let conf = render_conf(&profile, "1.2.3.4:1637");
+        let conf = render_conf(&profile, "1.2.3.4:1637").expect("render");
 
         assert!(conf.contains("Endpoint = 1.2.3.4:1637"));
         assert!(conf.contains(crate::model::AIRVPN_PUBLIC_KEY));
@@ -508,7 +567,7 @@ mod tests {
     #[test]
     fn renders_a_parsed_conf_with_its_own_peer_key() {
         let profile = parse_conf(TEMPLATE).expect("parse");
-        let conf = render_conf(&profile, "198.54.129.54:1637");
+        let conf = render_conf(&profile, "198.54.129.54:1637").expect("render");
         assert!(conf.contains("PublicKey = test-public"));
         assert!(conf.contains("PresharedKey = test-shared"));
         assert!(conf.contains("Endpoint = 198.54.129.54:1637"));
@@ -601,6 +660,35 @@ mod tests {
         let mut new_preshared = base.clone();
         new_preshared.preshared_key = Some("another-shared".into());
         assert_ne!(fingerprint(&base), fingerprint(&new_preshared));
+
+        let mut new_dns = base.clone();
+        new_dns.dns = Some("1.1.1.1".into());
+        assert_ne!(fingerprint(&base), fingerprint(&new_dns));
+
+        let mut new_mtu = base.clone();
+        new_mtu.mtu = Some(1420);
+        assert_ne!(fingerprint(&base), fingerprint(&new_mtu));
+
+        let mut new_keepalive = base.clone();
+        new_keepalive.keepalive = Some(25);
+        assert_ne!(fingerprint(&base), fingerprint(&new_keepalive));
+    }
+
+    #[test]
+    fn rejects_control_chars_in_profile_fields() {
+        let base = parse_conf(TEMPLATE).expect("parse");
+
+        let mut bad_key = base.clone();
+        bad_key.private_key.push_str("\nPostUp = evil");
+        assert!(render_conf(&bad_key, "1.2.3.4:1637").is_err());
+
+        let mut bad_addr = base.clone();
+        bad_addr.address.push_str("\r\nPostUp = evil");
+        assert!(render_conf(&bad_addr, "1.2.3.4:1637").is_err());
+
+        let mut bad_dns = base.clone();
+        bad_dns.dns = Some("10.128.0.1\nPostUp = evil".into());
+        assert!(render_conf(&bad_dns, "1.2.3.4:1637").is_err());
     }
 
     #[test]
@@ -614,8 +702,8 @@ mod tests {
 
         assert_eq!(fingerprint(&base), fingerprint(&moved));
         assert_ne!(
-            render_conf(&base, "1.1.1.1:1637"),
-            render_conf(&moved, "2.2.2.2:1637")
+            render_conf(&base, "1.1.1.1:1637").expect("render"),
+            render_conf(&moved, "2.2.2.2:1637").expect("render")
         );
     }
 
@@ -808,23 +896,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn saved_settings_are_owner_only() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let temp = TempDir::new("settings-mode");
-        let path = temp.0.join("settings.json");
-        save_to(&path, &Persisted::default()).expect("save");
-
-        let mode = std::fs::metadata(&path)
-            .expect("metadata")
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
-
-    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
 
@@ -844,7 +915,7 @@ mod tests {
         let runtime_dir = temp.0.join("runtime");
         let path = runtime_dir.join(format!("{TUNNEL_NAME}.conf"));
         let profile = parse_conf(TEMPLATE).expect("parse");
-        let body = render_conf(&profile, "1.2.3.4:1637");
+        let body = render_conf(&profile, "1.2.3.4:1637").expect("render");
 
         write_runtime_conf(&path, &body).expect("write runtime");
         assert!(body.contains("PrivateKey = test-private"));
@@ -862,20 +933,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn settings_are_written_owner_only() {
+    fn saved_settings_are_owner_only() {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new("settings-perms");
         let path = temp.0.join("settings.json");
         let mut settings = Persisted::default();
         settings.zoom = Some(1.1);
-        let body = serde_json::to_string_pretty(&settings).expect("serialize");
 
-        write_private(&path, &body).expect("write settings");
+        save_to(&path, &settings).expect("save settings");
         assert_eq!(mode_of(&path), 0o600);
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
-        write_private(&path, &body).expect("rewrite settings");
+        save_to(&path, &settings).expect("resave settings");
         assert_eq!(mode_of(&path), 0o600);
     }
 }
