@@ -245,7 +245,7 @@ mod win {
             return None;
         }
 
-        let mut attributes = SECURITY_ATTRIBUTES {
+        let attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
@@ -260,10 +260,10 @@ mod win {
             64 * 1024,
             64 * 1024,
             0,
-            &mut attributes,
+            &attributes,
         );
 
-        LocalFree(descriptor as *mut c_void);
+        LocalFree(descriptor);
         if handle == INVALID_HANDLE_VALUE {
             None
         } else {
@@ -335,7 +335,7 @@ mod win {
         if raw == 0 {
             return;
         }
-        let mut status = SERVICE_STATUS {
+        let status = SERVICE_STATUS {
             dwServiceType: SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState: state,
             dwControlsAccepted: if state == SERVICE_RUNNING {
@@ -348,7 +348,7 @@ mod win {
             dwCheckPoint: 0,
             dwWaitHint: 0,
         };
-        SetServiceStatus(raw as SERVICE_STATUS_HANDLE, &mut status);
+        SetServiceStatus(raw as SERVICE_STATUS_HANDLE, &status);
     }
 
     unsafe extern "system" fn control_handler(

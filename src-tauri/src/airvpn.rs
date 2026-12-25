@@ -66,7 +66,7 @@ pub async fn fetch_servers() -> Result<Vec<Server>, String> {
         return Err("AirVPN returned an empty server list".into());
     }
 
-    servers.sort_by(|a, b| a.currentload.cmp(&b.currentload));
+    servers.sort_by_key(|a| a.currentload);
     Ok(servers)
 }
 

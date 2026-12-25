@@ -912,8 +912,10 @@ mod tests {
         let backup = temp.0.join("settings.json.corrupt-backup");
         assert_eq!(std::fs::read_to_string(&backup).expect("read backup"), raw);
 
-        let mut next = Persisted::default();
-        next.zoom = Some(1.1);
+        let next = Persisted {
+            zoom: Some(1.1),
+            ..Default::default()
+        };
         save_to(&path, &next).expect("save after backup");
         assert_eq!(std::fs::read_to_string(&backup).expect("read backup"), raw);
         let stored: Persisted =
@@ -960,16 +962,18 @@ mod tests {
     fn atomic_save_round_trips_without_leaving_temp_files() {
         let temp = TempDir::new("atomic-settings");
         let path = temp.0.join("settings.json");
-        let mut value = Persisted::default();
-        value.zoom = Some(1.1);
-        value.start_minimized = true;
-        value.auto_connect = true;
-        value.presets = Some(vec![pin(
-            "nl",
-            "Netherlands",
-            "3 servers",
-            "nl3.vpn.airdns.org:1637",
-        )]);
+        let mut value = Persisted {
+            zoom: Some(1.1),
+            start_minimized: true,
+            auto_connect: true,
+            presets: Some(vec![pin(
+                "nl",
+                "Netherlands",
+                "3 servers",
+                "nl3.vpn.airdns.org:1637",
+            )]),
+            ..Default::default()
+        };
 
         save_to(&path, &value).expect("save");
         let loaded = load_from(&path);

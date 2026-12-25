@@ -137,7 +137,7 @@ pub fn measure(endpoints: &[String]) -> HashMap<String, u32> {
             std::thread::sleep(Duration::from_millis(30));
         }
         let mut handles = Vec::new();
-        for endpoint in chunk.to_vec() {
+        for endpoint in chunk.iter().cloned() {
             handles.push(std::thread::spawn(move || {
                 let value = probe(&endpoint);
                 (endpoint, value)
