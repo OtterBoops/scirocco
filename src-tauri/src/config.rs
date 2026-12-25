@@ -8,12 +8,22 @@ use tauri::{AppHandle, Manager};
 use crate::model::{Preset, Target, WgProfile};
 
 pub const TUNNEL_NAME: &str = "scirocco";
+pub const ALLOWED_WG_PORTS: [u16; 4] = [1637, 443, 51820, 2018];
+pub const DEFAULT_WG_PORT: u16 = 1637;
 const DEFAULT_TEMPLATE_FILE: &str = "AirVPN_All-servers_UDP-1637-Entry3.conf";
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+fn default_wg_port() -> u16 {
+    DEFAULT_WG_PORT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Persisted {
     #[serde(default)]
     pub template_path: Option<String>,
@@ -29,6 +39,26 @@ pub struct Persisted {
     pub start_minimized: bool,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default = "default_wg_port")]
+    pub wg_port: u16,
+    #[serde(default = "default_true")]
+    pub auto_failover: bool,
+}
+
+impl Default for Persisted {
+    fn default() -> Self {
+        Self {
+            template_path: None,
+            presets: None,
+            zoom: None,
+            profile: None,
+            last_target: None,
+            start_minimized: false,
+            auto_connect: false,
+            wg_port: DEFAULT_WG_PORT,
+            auto_failover: true,
+        }
+    }
 }
 
 pub const ZOOM_MIN: f64 = 0.85;
@@ -70,6 +100,39 @@ pub fn save_launch_prefs(
         current.start_minimized = start_minimized;
         current.auto_connect = auto_connect;
     })
+}
+
+pub fn normalize_wg_port(port: u16) -> u16 {
+    if ALLOWED_WG_PORTS.contains(&port) {
+        port
+    } else {
+        DEFAULT_WG_PORT
+    }
+}
+
+pub fn wg_port(app: &AppHandle) -> u16 {
+    normalize_wg_port(load(app).wg_port)
+}
+
+pub fn save_wg_port(app: &AppHandle, port: u16) -> Result<u16, String> {
+    if !ALLOWED_WG_PORTS.contains(&port) {
+        return Err(format!("Unsupported WireGuard port: {port}"));
+    }
+    update_settings(app, |current| {
+        current.wg_port = port;
+    })?;
+    Ok(port)
+}
+
+pub fn auto_failover(app: &AppHandle) -> bool {
+    load(app).auto_failover
+}
+
+pub fn save_auto_failover(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    update_settings(app, |current| {
+        current.auto_failover = enabled;
+    })?;
+    Ok(enabled)
 }
 
 pub fn zoom(app: &AppHandle) -> f64 {
@@ -522,6 +585,14 @@ pub fn validate_endpoint(endpoint: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+pub fn with_port(endpoint: &str, port: u16) -> Result<String, String> {
+    let valid = validate_endpoint(endpoint)?;
+    let (host, _) = valid
+        .rsplit_once(':')
+        .ok_or_else(|| "Endpoint must look like host:port".to_string())?;
+    Ok(format!("{host}:{port}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +651,36 @@ mod tests {
         assert!(validate_endpoint("no-port").is_err());
         assert!(validate_endpoint(":1637").is_err());
         assert!(validate_endpoint("host:notaport").is_err());
+    }
+
+    #[test]
+    fn with_port_replaces_trailing_port() {
+        assert_eq!(
+            with_port("ch3.vpn.airdns.org:1637", 443).expect("rewrite"),
+            "ch3.vpn.airdns.org:443"
+        );
+        assert_eq!(
+            with_port(" 198.44.159.133:1637 ", 51820).expect("rewrite"),
+            "198.44.159.133:51820"
+        );
+        assert!(with_port("no-port", 443).is_err());
+        assert!(with_port(":1637", 443).is_err());
+    }
+
+    #[test]
+    fn wg_port_and_auto_failover_default_and_round_trip() {
+        assert_eq!(ALLOWED_WG_PORTS, [1637, 443, 51820, 2018]);
+        assert_eq!(normalize_wg_port(443), 443);
+        assert_eq!(normalize_wg_port(9999), DEFAULT_WG_PORT);
+
+        let defaults: Persisted = serde_json::from_str(r#"{"template_path":null}"#).expect("parse");
+        assert_eq!(defaults.wg_port, DEFAULT_WG_PORT);
+        assert!(defaults.auto_failover);
+
+        let custom: Persisted =
+            serde_json::from_str(r#"{"wg_port":2018,"auto_failover":false}"#).expect("parse");
+        assert_eq!(custom.wg_port, 2018);
+        assert!(!custom.auto_failover);
     }
 
     fn pin(id: &str, label: &str, region: &str, endpoint: &str) -> Preset {

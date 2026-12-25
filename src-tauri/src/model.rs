@@ -105,6 +105,8 @@ pub struct Settings {
     pub start_minimized: bool,
     pub auto_connect: bool,
     pub autostart: bool,
+    pub wg_port: u16,
+    pub auto_failover: bool,
     pub has_private_key: bool,
     pub has_preshared_key: bool,
     pub address: String,

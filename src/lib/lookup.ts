@@ -1,8 +1,10 @@
 import type { Server } from './types'
 
-const host_of = (endpoint: string | null) => {
+export const host_of = (endpoint: string | null) => {
   if (!endpoint) return null
-  const host = endpoint.split(':')[0]?.toLowerCase() ?? ''
+  const idx = endpoint.lastIndexOf(':')
+  const raw = idx >= 0 ? endpoint.slice(0, idx) : endpoint
+  const host = raw.trim().toLowerCase()
   return host.length > 0 ? host : null
 }
 

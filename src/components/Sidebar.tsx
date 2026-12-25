@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 import { CountryFlag } from './CountryFlag'
 import { LoadBar } from './LoadBar'
-import { country_of_endpoint, is_airdns, load_of_endpoint } from '../lib/lookup'
+import { country_of_endpoint, host_of, is_airdns, load_of_endpoint } from '../lib/lookup'
 import type { Preset, Server, Selection, SidebarProps } from '../lib/types'
 
 const SearchIcon = () => (
@@ -110,8 +110,29 @@ export const Sidebar = (props: SidebarProps) => {
     }
   }, [search_signal])
 
-  const pinned_by = (endpoint: string) =>
-    presets.find((preset) => preset.endpoint.toLowerCase() === endpoint.toLowerCase())
+  const latency_by_host = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const [ep, ms] of Object.entries(latency)) {
+      const host = host_of(ep)
+      if (host !== null && map.get(host) === undefined) map.set(host, ms)
+    }
+    return map
+  }, [latency])
+
+  const rtt_of = (endpoint: string) => {
+    const exact = latency[endpoint]
+    if (exact !== undefined) return exact
+    const host = host_of(endpoint)
+    return host === null ? undefined : latency_by_host.get(host)
+  }
+
+  const pinned_by = (endpoint: string) => {
+    const target_host = host_of(endpoint)
+    return presets.find((preset) => {
+      const preset_host = host_of(preset.endpoint)
+      return target_host !== null && preset_host === target_host
+    })
+  }
 
   const preset_key = presets.map((preset) => preset.endpoint).join('|')
 
@@ -290,13 +311,17 @@ export const Sidebar = (props: SidebarProps) => {
                 const target = preset_selection(preset)
                 const preset_country = country_of_endpoint(preset.endpoint, servers)
                 const active_country = country_of_endpoint(active_endpoint, servers)
+                const preset_host = host_of(preset.endpoint)
+                const active_host = host_of(active_endpoint)
+                const selection_host = host_of(selection?.endpoint ?? null)
                 const active =
-                  selection?.endpoint === preset.endpoint ||
-                  active_endpoint === preset.endpoint ||
+                  (preset_host !== null &&
+                    (preset_host === selection_host || preset_host === active_host)) ||
                   (is_airdns(preset.endpoint) &&
                     preset_country !== null &&
                     preset_country === active_country)
                 const preset_load = load_of_endpoint(preset.endpoint, servers)
+                const preset_rtt = rtt_of(preset.endpoint)
                 return (
                   <div
                     key={preset.id}
@@ -315,9 +340,7 @@ export const Sidebar = (props: SidebarProps) => {
                         <span class="block truncate text-[11px] tabular-nums text-dim">
                           {preset.region}
                           {preset_load === null ? '' : ` · ${clamp_load(preset_load)}%`}
-                          {latency[preset.endpoint] === undefined
-                            ? ''
-                            : ` · ${latency[preset.endpoint]} ms`}
+                          {preset_rtt === undefined ? '' : ` · ${preset_rtt} ms`}
                         </span>
                       </span>
                     </button>
@@ -354,12 +377,12 @@ export const Sidebar = (props: SidebarProps) => {
               const group_target = country_preset(group)
               const group_pin = pinned_by(group_target.endpoint)
               const group_rtts = group.servers
-                .map((server) => latency[server_preset(server).endpoint])
+                .map((server) => rtt_of(server_preset(server).endpoint))
                 .filter((ms): ms is number => ms !== undefined)
               const group_rtt =
                 group_rtts.length > 0
                   ? Math.min(...group_rtts)
-                  : latency[group_target.endpoint]
+                  : rtt_of(group_target.endpoint)
               return (
                 <div key={group.code}>
                   <div class="group flex items-center gap-1.5 rounded-lg hover:bg-white/[0.04]">
@@ -407,10 +430,13 @@ export const Sidebar = (props: SidebarProps) => {
                     <div class="mb-1 space-y-px">
                       {group.servers.map((server) => {
                         const server_target = server_preset(server)
+                        const active_host = host_of(active_endpoint)
                         const active =
                           selection?.id === server.ip_v4_in3 ||
-                          active_endpoint === server_target.endpoint
+                          (active_host !== null &&
+                            active_host === server.ip_v4_in3.toLowerCase())
                         const server_pin = pinned_by(server_target.endpoint)
+                        const server_rtt = rtt_of(server_target.endpoint)
                         return (
                           <div
                             key={server.ip_v4_in3}
@@ -427,9 +453,7 @@ export const Sidebar = (props: SidebarProps) => {
                                 <span class="block truncate text-[13px] text-text">{server.public_name}</span>
                                 <span class="block truncate text-[11px] text-dim">
                                   {server.location}
-                                  {latency[server_target.endpoint] === undefined
-                                    ? ''
-                                    : ` · ${latency[server_target.endpoint]} ms`}
+                                  {server_rtt === undefined ? '' : ` · ${server_rtt} ms`}
                                 </span>
                               </span>
                               <LoadBar value={server.currentload} width={36} />

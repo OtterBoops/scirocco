@@ -4,11 +4,12 @@ mod latency;
 mod model;
 mod tray;
 pub mod service;
+mod watchdog;
 pub mod wireguard;
 
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -28,6 +29,7 @@ struct Runtime {
     error: Option<String>,
     target: Option<Target>,
     template: Option<String>,
+    connected_at: Option<Instant>,
     generation: u64,
 }
 
@@ -35,6 +37,8 @@ struct Runtime {
 pub struct ClientState {
     runtime: Mutex<Runtime>,
     transition: tokio::sync::Mutex<()>,
+    servers: Mutex<Vec<Server>>,
+    servers_fetched_at: Mutex<Option<Instant>>,
 }
 
 impl ClientState {
@@ -81,6 +85,17 @@ impl ClientState {
     pub(crate) fn last_target(&self) -> Option<Target> {
         let rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
         rt.target.clone()
+    }
+
+    pub(crate) fn cached_servers(&self) -> (Vec<Server>, Option<Instant>) {
+        let servers = self.servers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let fetched_at = *self.servers_fetched_at.lock().unwrap_or_else(|e| e.into_inner());
+        (servers, fetched_at)
+    }
+
+    pub(crate) fn set_cached_servers(&self, servers: Vec<Server>) {
+        *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = servers;
+        *self.servers_fetched_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 }
 
@@ -198,7 +213,7 @@ async fn connect_inner(
     let _transition = state.transition.lock().await;
     let generation = state.next_generation();
 
-    let endpoint = match config::validate_endpoint(&endpoint) {
+    let endpoint = match config::with_port(&endpoint, config::wg_port(&app)) {
         Ok(value) => value,
         Err(err) => return fail(&app, err),
     };
@@ -268,6 +283,7 @@ async fn connect_inner(
                     rt.state = "connected".into();
                     rt.error = None;
                     rt.template = Some(fingerprint.clone());
+                    rt.connected_at = Some(Instant::now());
                 });
                 let snapshot = state.snapshot();
                 emit(&app, &snapshot);
@@ -318,6 +334,7 @@ async fn connect_inner(
         rt.state = "connected".into();
         rt.error = None;
         rt.template = Some(fingerprint);
+        rt.connected_at = Some(Instant::now());
     });
     let snapshot = state.snapshot();
     emit(&app, &snapshot);
@@ -331,6 +348,7 @@ fn fail_state(state: &ClientState, message: String) -> TunnelSnapshot {
         rt.state = "error".into();
         rt.error = Some(message);
         rt.public_ip = None;
+        rt.connected_at = None;
     });
     state.snapshot()
 }
@@ -369,6 +387,7 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
                 rt.endpoint = None;
                 rt.server_label = None;
                 rt.location = None;
+                rt.connected_at = None;
             });
             let snapshot = state.snapshot();
             emit(&app, &snapshot);
@@ -381,13 +400,14 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
 
 async fn quick_connect_inner(app: AppHandle) -> TunnelSnapshot {
     if let Ok(servers) = airvpn::fetch_servers().await {
+        app.state::<ClientState>().set_cached_servers(servers.clone());
         let best = servers
             .iter()
             .filter(|s| s.health.eq_ignore_ascii_case("ok"))
             .min_by_key(|s| s.currentload);
 
         if let Some(server) = best {
-            let endpoint = format!("{}:1637", server.ip_v4_in3);
+            let endpoint = format!("{}:{}", server.ip_v4_in3, config::wg_port(&app));
             let label = server.public_name.clone();
             let region = format!("{} · {}", server.country_name, server.location);
             return connect_inner(app, endpoint, label, region).await;
@@ -427,8 +447,10 @@ pub(crate) async fn connect_last_target(app: AppHandle) {
 }
 
 #[tauri::command]
-async fn fetch_servers() -> Result<Vec<Server>, String> {
-    airvpn::fetch_servers().await
+async fn fetch_servers(app: AppHandle) -> Result<Vec<Server>, String> {
+    let servers = airvpn::fetch_servers().await?;
+    app.state::<ClientState>().set_cached_servers(servers.clone());
+    Ok(servers)
 }
 
 #[tauri::command]
@@ -446,7 +468,40 @@ fn get_settings(app: AppHandle) -> Settings {
         start_minimized: config::start_minimized(&app),
         auto_connect: config::auto_connect(&app),
         autostart: autostart_enabled(&app),
+        wg_port: config::wg_port(&app),
+        auto_failover: config::auto_failover(&app),
     }
+}
+
+#[tauri::command]
+async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
+    let saved = config::save_wg_port(&app, port)?;
+    let active = {
+        let state = app.state::<ClientState>();
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        if rt.state == "connected" {
+            match (rt.endpoint.clone(), rt.server_label.clone(), rt.location.clone()) {
+                (Some(endpoint), Some(label), Some(region)) => Some((endpoint, label, region)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((endpoint, label, region)) = active {
+        if let Ok(next_endpoint) = config::with_port(&endpoint, saved) {
+            if next_endpoint != endpoint {
+                let _ = connect_inner(app.clone(), next_endpoint, label, region).await;
+            }
+        }
+    }
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
+fn set_auto_failover(app: AppHandle, enabled: bool) -> Result<Settings, String> {
+    config::save_auto_failover(&app, enabled)?;
+    Ok(get_settings(app))
 }
 
 #[tauri::command]
@@ -759,6 +814,8 @@ pub fn run() {
             set_zoom,
             set_autostart,
             set_launch_prefs,
+            set_wg_port,
+            set_auto_failover,
             control_service,
             check_updates,
             measure_latency,
@@ -794,6 +851,8 @@ pub fn run() {
                     }
                 });
             }
+
+            watchdog::spawn(app.handle().clone());
 
             Ok(())
         })

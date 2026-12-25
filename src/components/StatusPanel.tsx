@@ -6,6 +6,7 @@ import { format_bytes, format_rate, format_uptime } from '../lib/lookup'
 import type { StatusPanelProps, TunnelState } from '../lib/types'
 
 const ZOOMS = [0.85, 0.9, 1, 1.1, 1.25]
+const WG_PORTS = [1637, 443, 51820, 2018]
 const WINDOWS = [2, 5, 10]
 const SAMPLES_PER_MINUTE = 30
 
@@ -90,6 +91,8 @@ const SettingsView = (props: StatusPanelProps) => {
     on_zoom,
     on_autostart,
     on_launch_prefs,
+    on_wg_port,
+    on_auto_failover,
     on_check_updates,
     update_info,
     checking_update,
@@ -98,6 +101,7 @@ const SettingsView = (props: StatusPanelProps) => {
   const has_wireguard = env !== null && (env.wireguard_exe !== null || env.wg_exe !== null)
   const needs_service = has_wireguard && !env.service_running && !env.elevated
   const current_zoom = settings?.zoom ?? 1
+  const current_port = settings?.wg_port ?? 1637
 
   return (
     <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
@@ -107,6 +111,43 @@ const SettingsView = (props: StatusPanelProps) => {
       </div>
 
       <TemplatePicker settings={settings} busy={busy} on_import={on_import} on_save={on_save} />
+
+      <section class="rounded-2xl border border-white/[0.07] bg-card px-5 py-4">
+        <div class="flex items-center justify-between gap-3">
+          <div class="text-[15px] font-semibold text-text">WireGuard port</div>
+          <span class="font-mono text-[11px] tabular-nums text-muted">UDP {current_port}</span>
+        </div>
+        <div class="mt-3 flex gap-1 rounded-lg border border-white/[0.07] bg-ink/50 p-1">
+          {WG_PORTS.map((port) => {
+            const active = current_port === port
+            return (
+              <button
+                key={port}
+                type="button"
+                disabled={busy}
+                onClick={() => on_wg_port(port)}
+                aria-pressed={active}
+                class={`flex-1 rounded-md py-1 font-mono text-[11px] font-medium tabular-nums transition-colors disabled:opacity-50 ${
+                  active ? 'bg-accent text-[#06222e]' : 'text-dim hover:text-text'
+                }`}
+              >
+                {port}
+              </button>
+            )
+          })}
+        </div>
+        <p class="mt-2 text-[11px] text-dim">
+          Applied to every connect, pin, and auto-connect. Switching while connected warm-swaps the live tunnel.
+        </p>
+        <div class="mt-3">
+          <Toggle
+            label="Auto-failover"
+            hint="Warm-swap to another server in the same country if handshake stalls or load spikes"
+            checked={settings?.auto_failover ?? true}
+            on_change={on_auto_failover}
+          />
+        </div>
+      </section>
 
       <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
         <div class="flex items-center justify-between gap-3">

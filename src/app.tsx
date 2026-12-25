@@ -6,7 +6,7 @@ import { Sidebar } from './components/Sidebar'
 import { StatusPanel } from './components/StatusPanel'
 import type { ThroughputSample } from './components/ThroughputChart'
 import * as api from './lib/api'
-import { country_of_endpoint } from './lib/lookup'
+import { country_of_endpoint, host_of } from './lib/lookup'
 import type {
   EnvInfo,
   FastestPick,
@@ -356,6 +356,25 @@ export const App = () => {
     }
   }
 
+  const apply_wg_port = async (port: number) => {
+    set_busy(true)
+    try {
+      set_settings(await api.setWgPort(port))
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const toggle_auto_failover = async (enabled: boolean) => {
+    try {
+      set_settings(await api.setAutoFailover(enabled))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
   const service_control = async (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => {
     set_busy(true)
     try {
@@ -406,8 +425,17 @@ export const App = () => {
       (server) => server.health.toLowerCase() === 'ok' && server.currentload < 75,
     )
 
+    const by_host = new Map<string, number>()
+    for (const [ep, ms] of Object.entries(latency)) {
+      const host = host_of(ep)
+      if (host !== null && by_host.get(host) === undefined) by_host.set(host, ms)
+    }
+
     const ranked = healthy
-      .map((server) => ({ server, rtt: latency[`${server.ip_v4_in3}:1637`] }))
+      .map((server) => ({
+        server,
+        rtt: latency[`${server.ip_v4_in3}:1637`] ?? by_host.get(server.ip_v4_in3.toLowerCase()),
+      }))
       .filter((entry): entry is { server: Server; rtt: number } => entry.rtt !== undefined)
       .sort((a, b) => a.rtt - b.rtt)
 
@@ -488,6 +516,8 @@ export const App = () => {
             on_launch_prefs={(start_minimized, auto_connect) =>
               void set_launch_prefs(start_minimized, auto_connect)
             }
+            on_wg_port={(port) => void apply_wg_port(port)}
+            on_auto_failover={(enabled) => void toggle_auto_failover(enabled)}
             on_check_updates={() => void check_updates()}
             update_info={update_info}
             checking_update={checking_update}

@@ -21,6 +21,9 @@ export const setZoom = (factor: number) => invoke<number>('set_zoom', { factor }
 export const setAutostart = (enabled: boolean) => invoke<boolean>('set_autostart', { enabled })
 export const setLaunchPrefs = (start_minimized: boolean, auto_connect: boolean) =>
   invoke<Settings>('set_launch_prefs', { startMinimized: start_minimized, autoConnect: auto_connect })
+export const setWgPort = (port: number) => invoke<Settings>('set_wg_port', { port })
+export const setAutoFailover = (enabled: boolean) =>
+  invoke<Settings>('set_auto_failover', { enabled })
 export const checkUpdates = () => invoke<UpdateInfo>('check_updates')
 export const controlService = (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') =>
   invoke<EnvInfo>('control_service', { action })

@@ -35,6 +35,8 @@ export interface Settings {
   start_minimized: boolean
   auto_connect: boolean
   autostart: boolean
+  wg_port: number
+  auto_failover: boolean
   has_private_key: boolean
   has_preshared_key: boolean
   address: string
@@ -125,6 +127,8 @@ export interface StatusPanelProps {
   on_zoom: (factor: number) => void
   on_autostart: (enabled: boolean) => void
   on_launch_prefs: (start_minimized: boolean, auto_connect: boolean) => void
+  on_wg_port: (port: number) => void
+  on_auto_failover: (enabled: boolean) => void
   on_check_updates: () => void
   update_info: UpdateInfo | null
   checking_update: boolean
