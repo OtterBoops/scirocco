@@ -3,7 +3,7 @@ import { CountryFlag } from './CountryFlag'
 import { TemplatePicker } from './TemplatePicker'
 import { ThroughputChart } from './ThroughputChart'
 import { format_bytes, format_rate, format_uptime } from '../lib/lookup'
-import type { StatusPanelProps, TunnelState } from '../lib/types'
+import type { StatusPanelProps, TunnelEventKind, TunnelState } from '../lib/types'
 
 const ZOOMS = [0.85, 0.9, 1, 1.1, 1.25]
 const WG_PORTS = [1637, 443, 51820, 2018]
@@ -41,6 +41,30 @@ const pill_text: Record<TunnelState, string> = {
   disconnecting: 'Stopping',
   connected: 'Connected',
   error: 'Error',
+}
+
+const event_tone: Record<TunnelEventKind, string> = {
+  connect: 'text-ok',
+  disconnect: 'text-muted',
+  failover: 'text-warn',
+  drop: 'text-bad',
+  error: 'text-bad',
+}
+
+const event_label: Record<TunnelEventKind, string> = {
+  connect: 'connect',
+  disconnect: 'disconnect',
+  failover: 'failover',
+  drop: 'drop',
+  error: 'error',
+}
+
+const format_event_time = (ts: number) => {
+  const date = new Date(ts)
+  const h = String(date.getHours()).padStart(2, '0')
+  const m = String(date.getMinutes()).padStart(2, '0')
+  const s = String(date.getSeconds()).padStart(2, '0')
+  return `${h}:${m}:${s}`
 }
 
 const Toggle = ({
@@ -95,6 +119,7 @@ const SettingsView = (props: StatusPanelProps) => {
     on_auto_failover,
     on_kill_switch,
     on_allow_lan,
+    on_notify_on_failover,
     on_check_updates,
     update_info,
     checking_update,
@@ -159,6 +184,12 @@ const SettingsView = (props: StatusPanelProps) => {
             hint="Permit local network devices and DHCP while the kill switch is active"
             checked={settings?.allow_lan ?? true}
             on_change={on_allow_lan}
+          />
+          <Toggle
+            label="Notify on failover or drop"
+            hint="Show a desktop notification when auto-failover swaps servers or the tunnel drops"
+            checked={settings?.notify_on_failover ?? true}
+            on_change={on_notify_on_failover}
           />
         </div>
       </section>
@@ -328,6 +359,7 @@ export const StatusPanel = (props: StatusPanelProps) => {
     settings,
     country,
     samples,
+    events,
     busy,
     on_connect,
     on_disconnect,
@@ -336,6 +368,7 @@ export const StatusPanel = (props: StatusPanelProps) => {
   const [now, set_now] = useState(() => Date.now())
   const [started_at, set_started_at] = useState<number | null>(null)
   const [window_minutes, set_window_minutes] = useState(5)
+  const [copied, set_copied] = useState(false)
 
   const connected = snapshot.state === 'connected'
   const engaged = connected || snapshot.state === 'connecting' || snapshot.state === 'disconnecting'
@@ -394,6 +427,38 @@ export const StatusPanel = (props: StatusPanelProps) => {
   const missing_wireguard = env !== null && !has_wireguard
   const network_locked =
     snapshot.kill_switch_active && snapshot.state !== 'connected' && snapshot.state !== 'connecting'
+  const recent_events = [...events].reverse()
+
+  const copy_diagnostics = async () => {
+    const lines = [
+      `Scirocco v${__APP_VERSION__}`,
+      `Generated: ${new Date().toISOString()}`,
+      `State: ${snapshot.state}`,
+      `Endpoint: ${snapshot.endpoint ?? '-'}`,
+      `Server: ${snapshot.server_label ?? '-'}`,
+      `Location: ${snapshot.location ?? '-'}`,
+      `Public IP: ${snapshot.public_ip ?? '-'}`,
+      `Handshake: ${format_age(snapshot.handshake_age_secs)}`,
+      `WG port: ${settings?.wg_port ?? '-'}`,
+      `Auto-failover: ${settings?.auto_failover ? 'on' : 'off'}`,
+      `Kill switch: ${settings?.kill_switch ? 'on' : 'off'}`,
+      `Failover notifications: ${settings?.notify_on_failover ? 'on' : 'off'}`,
+      `Service running: ${env ? (env.service_running ? 'yes' : 'no') : 'unknown'}`,
+      `Elevated: ${env ? (env.elevated ? 'yes' : 'no') : 'unknown'}`,
+      '',
+      `Recent activity (${events.length}):`,
+      ...(events.length === 0
+        ? ['(none)']
+        : events.map((ev) => `${new Date(ev.ts).toISOString()} [${ev.kind}] ${ev.message}`)),
+    ]
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'))
+      set_copied(true)
+      window.setTimeout(() => set_copied(false), 2000)
+    } catch {
+      set_copied(false)
+    }
+  }
 
   return (
     <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
@@ -525,6 +590,44 @@ export const StatusPanel = (props: StatusPanelProps) => {
           <div class="mt-1 truncate font-mono text-[11px] tabular-nums text-text">{endpoint}</div>
         </div>
       </div>
+
+      <section class="shrink-0 rounded-2xl border border-white/[0.07] bg-card px-4 py-3">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex items-baseline gap-2">
+            <span class="text-[11px] font-semibold uppercase tracking-[0.14em] text-dim">Recent activity</span>
+            {events.length > 0 && (
+              <span class="font-mono text-[10px] tabular-nums text-dim">{events.length}</span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => void copy_diagnostics()}
+            class="rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-white/[0.08] hover:text-text"
+          >
+            {copied ? 'Copied' : 'Copy diagnostics'}
+          </button>
+        </div>
+
+        {recent_events.length === 0 ? (
+          <p class="mt-2 text-[11px] text-dim">No tunnel activity yet.</p>
+        ) : (
+          <ul class="mt-2 max-h-32 space-y-1 overflow-y-auto pr-1 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
+            {recent_events.map((ev, index) => (
+              <li key={`${ev.ts}-${index}`} class="flex items-baseline gap-2 text-[11px] leading-snug">
+                <span class="shrink-0 font-mono text-[10px] tabular-nums text-dim">
+                  {format_event_time(ev.ts)}
+                </span>
+                <span
+                  class={`shrink-0 font-mono text-[10px] uppercase tracking-[0.08em] ${event_tone[ev.kind] ?? 'text-muted'}`}
+                >
+                  {event_label[ev.kind] ?? ev.kind}
+                </span>
+                <span class="min-w-0 flex-1 break-words text-muted">{ev.message}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </div>
   )
 }

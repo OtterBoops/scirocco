@@ -24,6 +24,18 @@ pub enum FailoverReason {
     HighLoad { current: u32, target: u32 },
 }
 
+impl FailoverReason {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::StaleHandshake => "stale handshake".into(),
+            Self::NeverHandshaked => "no handshake".into(),
+            Self::HighLoad { current, target } => {
+                format!("high load {current}% -> {target}%")
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct WatchdogState {
     pub last_failover: Option<Instant>,
@@ -285,8 +297,16 @@ pub fn spawn(app: AppHandle) {
             let label = candidate.public_name.clone();
             let region = format!("{} · {}", candidate.country_name, candidate.location);
 
-            eprintln!(
-                "watchdog failover ({reason:?}): {endpoint} -> {next_endpoint} ({label})"
+            let reason_text = reason.describe();
+            let event_msg = format!(
+                "Auto-failover ({reason_text}): {endpoint} -> {label} ({next_endpoint})"
+            );
+            eprintln!("{event_msg}");
+            crate::record_event(&app, "failover", event_msg);
+            crate::notify::send(
+                &app,
+                "Scirocco auto-failover",
+                format!("Switched to {label} ({reason_text})"),
             );
 
             let _ = connect_inner(app.clone(), next_endpoint, label, region).await;
@@ -528,5 +548,19 @@ mod tests {
             now + Duration::from_secs(30),
         )
         .is_none());
+    }
+
+    #[test]
+    fn describes_failover_reasons_for_activity_log() {
+        assert_eq!(FailoverReason::StaleHandshake.describe(), "stale handshake");
+        assert_eq!(FailoverReason::NeverHandshaked.describe(), "no handshake");
+        assert_eq!(
+            FailoverReason::HighLoad {
+                current: 92,
+                target: 18
+            }
+            .describe(),
+            "high load 92% -> 18%"
+        );
     }
 }

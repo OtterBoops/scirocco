@@ -3,19 +3,23 @@ pub mod config;
 pub mod killswitch;
 pub mod latency;
 pub mod model;
+mod notify;
 mod tray;
 pub mod service;
 mod watchdog;
 pub mod wireguard;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::model::{EnvInfo, Preset, Server, Settings, Target, TunnelSnapshot};
+use crate::model::{EnvInfo, Preset, Server, Settings, Target, TunnelEvent, TunnelSnapshot};
 use crate::wireguard::{PeerStats, Tools};
+
+pub(crate) const MAX_EVENTS: usize = 100;
 
 const NO_BACKEND: &str = "The background service is not running and this app is not elevated. \
 Enable the background service once (one-time UAC) to connect without further prompts.";
@@ -41,6 +45,7 @@ pub struct ClientState {
     transition: tokio::sync::Mutex<()>,
     servers: Mutex<Vec<Server>>,
     servers_fetched_at: Mutex<Option<Instant>>,
+    events: Mutex<VecDeque<TunnelEvent>>,
 }
 
 impl ClientState {
@@ -100,6 +105,42 @@ impl ClientState {
         *self.servers.lock().unwrap_or_else(|e| e.into_inner()) = servers;
         *self.servers_fetched_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
+
+    fn push_event(&self, kind: impl Into<String>, message: impl Into<String>) -> TunnelEvent {
+        let event = TunnelEvent {
+            ts: now_ms(),
+            kind: kind.into(),
+            message: message.into(),
+        };
+        let mut log = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        while log.len() >= MAX_EVENTS {
+            log.pop_front();
+        }
+        log.push_back(event.clone());
+        event
+    }
+
+    fn events(&self) -> Vec<TunnelEvent> {
+        let log = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        log.iter().cloned().collect()
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+pub(crate) fn record_event(
+    app: &AppHandle,
+    kind: &str,
+    message: impl Into<String>,
+) -> TunnelEvent {
+    let event = app.state::<ClientState>().push_event(kind, message);
+    let _ = app.emit("tunnel://event", &event);
+    event
 }
 
 fn emit(app: &AppHandle, snapshot: &TunnelSnapshot) {
@@ -284,8 +325,8 @@ async fn connect_inner(
         rt.public_ip = None;
         rt.target = Some(Target {
             endpoint: endpoint.clone(),
-            label,
-            region,
+            label: label.clone(),
+            region: region.clone(),
         });
     });
     if let Some(target) = state.last_target() {
@@ -338,6 +379,11 @@ async fn connect_inner(
                     rt.template = Some(fingerprint.clone());
                     rt.connected_at = Some(Instant::now());
                 });
+                record_event(
+                    &app,
+                    "connect",
+                    format!("Switched to {label} ({region}) via {endpoint}"),
+                );
                 let snapshot = state.snapshot();
                 emit(&app, &snapshot);
                 spawn_ip_lookup(app.clone(), generation, 500);
@@ -415,6 +461,11 @@ async fn connect_inner(
         rt.template = Some(fingerprint);
         rt.connected_at = Some(Instant::now());
     });
+    record_event(
+        &app,
+        "connect",
+        format!("Connected to {label} ({region}) via {endpoint}"),
+    );
     let snapshot = state.snapshot();
     emit(&app, &snapshot);
     spawn_ip_lookup(app.clone(), generation, 0);
@@ -422,19 +473,21 @@ async fn connect_inner(
     snapshot
 }
 
-fn fail_state(state: &ClientState, message: String) -> TunnelSnapshot {
+fn fail_state(state: &ClientState, message: String) -> (TunnelSnapshot, TunnelEvent) {
+    let event = state.push_event("error", message.clone());
     state.update(|rt| {
         rt.state = "error".into();
         rt.error = Some(message);
         rt.public_ip = None;
         rt.connected_at = None;
     });
-    state.snapshot()
+    (state.snapshot(), event)
 }
 
 fn fail(app: &AppHandle, message: String) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
-    let snapshot = fail_state(&state, message);
+    let (snapshot, event) = fail_state(&state, message);
+    let _ = app.emit("tunnel://event", &event);
     emit(app, &snapshot);
     snapshot
 }
@@ -443,6 +496,7 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
     let _transition = state.transition.lock().await;
     let generation = state.next_generation();
+    let prev_label = state.snapshot().server_label;
 
     state.update(|rt| {
         rt.state = "disconnecting".into();
@@ -475,6 +529,11 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
                 rt.connected_at = None;
                 rt.kill_switch_active = unlocked;
             });
+            let msg = match prev_label {
+                Some(name) => format!("Disconnected from {name}"),
+                None => "Disconnected".into(),
+            };
+            record_event(&app, "disconnect", msg);
             let snapshot = state.snapshot();
             emit(&app, &snapshot);
             spawn_ip_lookup(app.clone(), generation, 0);
@@ -558,6 +617,7 @@ fn get_settings(app: AppHandle) -> Settings {
         auto_failover: config::auto_failover(&app),
         kill_switch: config::kill_switch(&app),
         allow_lan: config::allow_lan(&app),
+        notify_on_failover: config::notify_on_failover(&app),
     }
 }
 
@@ -670,6 +730,17 @@ async fn unlock_network(app: AppHandle) -> Result<TunnelSnapshot, String> {
     emit(&app, &snapshot);
     spawn_ip_lookup(app.clone(), generation, 0);
     Ok(snapshot)
+}
+
+#[tauri::command]
+fn set_notify_on_failover(app: AppHandle, enabled: bool) -> Result<Settings, String> {
+    config::save_notify_on_failover(&app, enabled)?;
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
+fn get_events(app: AppHandle) -> Vec<TunnelEvent> {
+    app.state::<ClientState>().events()
 }
 
 #[tauri::command]
@@ -1023,17 +1094,26 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
         }
         Err(_) => {
             let mut transitioned = None;
+            let mut dropped_label = None;
             state.update(|rt| {
                 rt.kill_switch_active = ks_active;
                 if rt.generation == gen_before && rt.state == "connected" {
                     rt.generation = rt.generation.wrapping_add(1);
                     rt.state = "disconnected".into();
                     rt.public_ip = None;
+                    rt.connected_at = None;
+                    dropped_label = rt.server_label.clone();
                     transitioned = Some(rt.generation);
                 }
             });
             let snapshot = state.snapshot();
             if let Some(generation) = transitioned {
+                let msg = match dropped_label {
+                    Some(name) => format!("Tunnel dropped unexpectedly (was {name})"),
+                    None => "Tunnel dropped unexpectedly".into(),
+                };
+                record_event(&app, "drop", msg.clone());
+                notify::send(&app, "Scirocco tunnel dropped", msg);
                 refresh_tray(&app);
                 if !ks_active {
                     spawn_ip_lookup(app.clone(), generation, 0);
@@ -1111,6 +1191,8 @@ pub fn run() {
             set_kill_switch,
             set_allow_lan,
             unlock_network,
+            set_notify_on_failover,
+            get_events,
             control_service,
             check_updates,
             measure_latency,
@@ -1226,11 +1308,30 @@ mod tests {
             rt.public_ip = Some("10.0.0.1".into());
         });
 
-        let failed = fail_state(&state, "wg-quick down failed".into());
+        let (failed, event) = fail_state(&state, "wg-quick down failed".into());
         assert_eq!(failed.state, "error");
         assert_eq!(failed.error.as_deref(), Some("wg-quick down failed"));
         assert!(failed.public_ip.is_none());
         assert_eq!(state.snapshot().state, "error");
+        assert_eq!(event.kind, "error");
+        assert_eq!(event.message, "wg-quick down failed");
+        assert_eq!(state.events(), vec![event]);
+    }
+
+    #[test]
+    fn event_ring_buffer_bounds_to_max_events() {
+        let state = ClientState::default();
+        for idx in 0..(MAX_EVENTS + 25) {
+            state.push_event("connect", format!("event-{idx}"));
+        }
+        let events = state.events();
+        assert_eq!(events.len(), MAX_EVENTS);
+        assert_eq!(events.first().map(|e| e.message.as_str()), Some("event-25"));
+        let expected_last = format!("event-{}", MAX_EVENTS + 24);
+        assert_eq!(
+            events.last().map(|e| e.message.as_str()),
+            Some(expected_last.as_str())
+        );
     }
 
     #[test]

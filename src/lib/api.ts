@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
-import type { EnvInfo, Preset, Server, Settings, TunnelSnapshot, UpdateInfo } from './types'
+import type { EnvInfo, Preset, Server, Settings, TunnelEvent, TunnelSnapshot, UpdateInfo } from './types'
 
 export const fetchServers = () => invoke<Server[]>('fetch_servers')
 export const loadSettings = () => invoke<Settings>('get_settings')
@@ -28,6 +28,9 @@ export const setKillSwitch = (enabled: boolean) =>
   invoke<Settings>('set_kill_switch', { enabled })
 export const setAllowLan = (enabled: boolean) => invoke<Settings>('set_allow_lan', { enabled })
 export const unlockNetwork = () => invoke<TunnelSnapshot>('unlock_network')
+export const setNotifyOnFailover = (enabled: boolean) =>
+  invoke<Settings>('set_notify_on_failover', { enabled })
+export const getEvents = () => invoke<TunnelEvent[]>('get_events')
 export const checkUpdates = () => invoke<UpdateInfo>('check_updates')
 export const controlService = (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') =>
   invoke<EnvInfo>('control_service', { action })

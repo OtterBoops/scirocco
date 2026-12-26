@@ -39,6 +39,7 @@ export interface Settings {
   auto_failover: boolean
   kill_switch: boolean
   allow_lan: boolean
+  notify_on_failover: boolean
   has_private_key: boolean
   has_preshared_key: boolean
   address: string
@@ -66,6 +67,14 @@ export interface EnvInfo {
 }
 
 export type TunnelState = 'disconnected' | 'connecting' | 'connected' | 'disconnecting' | 'error'
+
+export type TunnelEventKind = 'connect' | 'disconnect' | 'failover' | 'drop' | 'error'
+
+export interface TunnelEvent {
+  ts: number
+  kind: TunnelEventKind
+  message: string
+}
 
 export type Tab = 'pinned' | 'countries' | 'settings'
 
@@ -121,6 +130,7 @@ export interface StatusPanelProps {
   settings: Settings | null
   country: string | null
   samples: ThroughputSample[]
+  events: TunnelEvent[]
   busy: boolean
   on_connect: () => void
   on_disconnect: () => void
@@ -135,6 +145,7 @@ export interface StatusPanelProps {
   on_kill_switch: (enabled: boolean) => void
   on_allow_lan: (enabled: boolean) => void
   on_unlock_network: () => void
+  on_notify_on_failover: (enabled: boolean) => void
   on_check_updates: () => void
   update_info: UpdateInfo | null
   checking_update: boolean

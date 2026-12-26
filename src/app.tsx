@@ -15,6 +15,7 @@ import type {
   Server,
   Settings,
   Tab,
+  TunnelEvent,
   TunnelSnapshot,
   UpdateInfo,
 } from './lib/types'
@@ -33,6 +34,7 @@ const idle: TunnelSnapshot = {
 }
 
 const MAX_SAMPLES = 300
+const MAX_EVENTS = 100
 const ZOOM_STEPS = [0.85, 0.9, 1, 1.1, 1.25]
 
 export const App = () => {
@@ -48,6 +50,7 @@ export const App = () => {
   const [rail_expanded, set_rail_expanded] = useState(false)
   const [search_signal, set_search_signal] = useState(0)
   const [samples, set_samples] = useState<ThroughputSample[]>([])
+  const [events, set_events] = useState<TunnelEvent[]>([])
   const [latency, set_latency] = useState<Record<string, number>>({})
   const [update_info, set_update_info] = useState<UpdateInfo | null>(null)
   const [checking_update, set_checking_update] = useState(false)
@@ -72,6 +75,7 @@ export const App = () => {
     void refresh()
     api.loadSettings().then(set_settings).catch((e) => set_error(String(e)))
     api.loadEnv().then(set_env).catch(() => undefined)
+    api.getEvents().then(set_events).catch(() => undefined)
   }, [])
 
   useEffect(() => {
@@ -98,6 +102,25 @@ export const App = () => {
 
     void listen<TunnelSnapshot>('tunnel://state', (event) => {
       if (!cancelled) set_snapshot(event.payload)
+    }).then((unlisten) => {
+      if (cancelled) unlisten()
+      else stop = unlisten
+    })
+
+    return () => {
+      cancelled = true
+      stop()
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    let stop = () => undefined as void
+
+    void listen<TunnelEvent>('tunnel://event', (event) => {
+      if (!cancelled) {
+        set_events((current) => [...current, event.payload].slice(-MAX_EVENTS))
+      }
     }).then((unlisten) => {
       if (cancelled) unlisten()
       else stop = unlisten
@@ -409,6 +432,14 @@ export const App = () => {
     }
   }
 
+  const toggle_notify_on_failover = async (enabled: boolean) => {
+    try {
+      set_settings(await api.setNotifyOnFailover(enabled))
+    } catch (e) {
+      set_error(String(e))
+    }
+  }
+
   const service_control = async (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => {
     set_busy(true)
     try {
@@ -537,6 +568,7 @@ export const App = () => {
             settings={settings}
             country={country}
             samples={samples}
+            events={events}
             busy={busy}
             on_connect={() => (active ? void run_connect(active) : void quick_connect())}
             on_disconnect={() => void run_disconnect()}
@@ -555,6 +587,7 @@ export const App = () => {
             on_kill_switch={(enabled) => void toggle_kill_switch(enabled)}
             on_allow_lan={(enabled) => void toggle_allow_lan(enabled)}
             on_unlock_network={() => void unlock_network()}
+            on_notify_on_failover={(enabled) => void toggle_notify_on_failover(enabled)}
             on_check_updates={() => void check_updates()}
             update_info={update_info}
             checking_update={checking_update}

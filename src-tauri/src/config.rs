@@ -48,6 +48,8 @@ pub struct Persisted {
     pub kill_switch: bool,
     #[serde(default = "default_true")]
     pub allow_lan: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_failover: bool,
 }
 
 impl Default for Persisted {
@@ -64,6 +66,7 @@ impl Default for Persisted {
             auto_failover: true,
             kill_switch: false,
             allow_lan: true,
+            notify_on_failover: true,
         }
     }
 }
@@ -160,6 +163,17 @@ pub fn allow_lan(app: &AppHandle) -> bool {
 pub fn save_allow_lan(app: &AppHandle, enabled: bool) -> Result<bool, String> {
     update_settings(app, |current| {
         current.allow_lan = enabled;
+    })?;
+    Ok(enabled)
+}
+
+pub fn notify_on_failover(app: &AppHandle) -> bool {
+    load(app).notify_on_failover
+}
+
+pub fn save_notify_on_failover(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    update_settings(app, |current| {
+        current.notify_on_failover = enabled;
     })?;
     Ok(enabled)
 }
@@ -832,15 +846,17 @@ mod tests {
         assert!(defaults.auto_failover);
         assert!(!defaults.kill_switch);
         assert!(defaults.allow_lan);
+        assert!(defaults.notify_on_failover);
 
         let custom: Persisted = serde_json::from_str(
-            r#"{"wg_port":2018,"auto_failover":false,"kill_switch":true,"allow_lan":false}"#,
+            r#"{"wg_port":2018,"auto_failover":false,"kill_switch":true,"allow_lan":false,"notify_on_failover":false}"#,
         )
         .expect("parse");
         assert_eq!(custom.wg_port, 2018);
         assert!(!custom.auto_failover);
         assert!(custom.kill_switch);
         assert!(!custom.allow_lan);
+        assert!(!custom.notify_on_failover);
     }
 
     fn pin(id: &str, label: &str, region: &str, endpoint: &str) -> Preset {
