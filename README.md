@@ -9,7 +9,7 @@ Desktop client for AirVPN's WireGuard endpoints (Windows and Linux). Tauri v2 (R
 - Stores your WireGuard credentials (`WgProfile`: private key, optional preshared key, assigned address, optional DNS/MTU/keepalive/peer key) in `settings.json` inside the app config directory, either by importing an AirVPN `.conf` or pasting keys in Settings. Renders the active runtime config to the app local data directory before bringing up the tunnel.
 - Swaps regions without dropping the adapter: when the tunnel is already up and the profile fingerprint has not changed, it moves the peer endpoint in place with `wg set` instead of tearing the tunnel down.
 - Drives WireGuardNT on Windows (`wireguard.exe /installtunnelservice` and `/uninstalltunnelservice`) or `wg-quick` on Linux, reads handshake and traffic counters from `wg show <name> dump`, and looks up the public IP via `api.ipify.org` with fallbacks to `icanhazip.com` and `ifconfig.me/ip`.
-- Includes a `scirocco` CLI sidecar (`scirocco status`, `scirocco service ...`, `scirocco upgrade`) installed on PATH by the Windows NSIS installer.
+- Includes a `scirocco` CLI sidecar (`scirocco status`, `scirocco connect`, `scirocco disconnect`, `scirocco servers`, `scirocco service ...`, `scirocco upgrade`) installed on PATH by the Windows NSIS installer.
 - Tray menu: connection status, Quick Connect, pinned presets, Connect, Disconnect, Show / Hide, Quit.
 
 ## Requirements
@@ -79,7 +79,7 @@ src-tauri/src/
   service.rs               JSON line protocol, Windows named pipe / SCM and Linux Unix socket / systemd
   tray.rs                  tray icon and menu
   bin/scirocco-service.rs  privileged helper service entry point
-  bin/scirocco-cli.rs      CLI sidecar (status, service, upgrade)
+  bin/scirocco-cli.rs      CLI sidecar (status, connect, disconnect, servers, service, upgrade)
 ```
 
 ## Notes

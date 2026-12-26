@@ -345,6 +345,7 @@ mod tests {
             ..Default::default()
         };
         let stale = PeerStats {
+            endpoint: None,
             handshake_epoch: None,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -373,6 +374,7 @@ mod tests {
         ];
         let mut wd = WatchdogState::default();
         let stats = PeerStats {
+            endpoint: None,
             handshake_epoch: Some(1_700_000_000),
             rx_bytes: 100,
             tx_bytes: 100,
@@ -400,6 +402,7 @@ mod tests {
         ];
         let mut wd = WatchdogState::default();
         let stats = PeerStats {
+            endpoint: None,
             handshake_epoch: None,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -427,6 +430,7 @@ mod tests {
         ];
         let mut wd = WatchdogState::default();
         let healthy = PeerStats {
+            endpoint: None,
             handshake_epoch: Some(1_700_000_000),
             rx_bytes: 100,
             tx_bytes: 100,
@@ -496,6 +500,7 @@ mod tests {
             failed_hosts: HashMap::from([("2.2.2.2".to_string(), now)]),
         };
         let stale = PeerStats {
+            endpoint: None,
             handshake_epoch: None,
             rx_bytes: 0,
             tx_bytes: 0,
