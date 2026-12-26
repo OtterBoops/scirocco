@@ -20,6 +20,14 @@ pub enum Request {
         pubkey: String,
         endpoint: String,
     },
+    SetKillSwitch {
+        enabled: bool,
+        #[serde(default)]
+        allow_endpoint: Option<String>,
+        #[serde(default)]
+        allow_lan: bool,
+    },
+    KillSwitchStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +37,8 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<PeerStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_active: Option<bool>,
 }
 
 impl Response {
@@ -37,6 +47,7 @@ impl Response {
             ok: true,
             error: None,
             stats: None,
+            kill_switch_active: None,
         }
     }
 
@@ -45,6 +56,16 @@ impl Response {
             ok: true,
             error: None,
             stats: Some(stats),
+            kill_switch_active: None,
+        }
+    }
+
+    fn with_kill_switch(active: bool) -> Self {
+        Self {
+            ok: true,
+            error: None,
+            stats: None,
+            kill_switch_active: Some(active),
         }
     }
 
@@ -53,6 +74,7 @@ impl Response {
             ok: false,
             error: Some(message.into()),
             stats: None,
+            kill_switch_active: None,
         }
     }
 
@@ -119,6 +141,15 @@ pub fn dispatch(request: Request, tools: &Tools) -> Response {
                 Err(e) => Response::failed(e),
             }
         }
+        Request::SetKillSwitch {
+            enabled,
+            allow_endpoint,
+            allow_lan,
+        } => match crate::killswitch::set(enabled, allow_endpoint.as_deref(), allow_lan) {
+            Ok(()) => Response::done(),
+            Err(e) => Response::failed(e),
+        },
+        Request::KillSwitchStatus => Response::with_kill_switch(crate::killswitch::is_active()),
     }
 }
 
@@ -359,6 +390,7 @@ mod win {
     ) -> u32 {
         if control == SERVICE_CONTROL_STOP {
             report(SERVICE_STOP_PENDING);
+            let _ = crate::killswitch::clear();
             report(SERVICE_STOPPED);
             std::process::exit(0);
         }
@@ -646,6 +678,17 @@ pub fn entry() {
         return;
     }
 
+    if has("--unlock") {
+        match crate::killswitch::clear() {
+            Ok(()) => println!("kill switch cleared"),
+            Err(err) => {
+                eprintln!("unlock failed: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if has("--console") {
         let dir = std::env::current_exe()
             .ok()
@@ -746,6 +789,29 @@ mod tests {
                 endpoint: "1.2.3.4:1637".into(),
             }
         );
+        assert_eq!(
+            parse_request(
+                r#"{"op":"set_kill_switch","enabled":true,"allow_endpoint":"1.2.3.4:1637","allow_lan":true}"#
+            )
+            .unwrap(),
+            Request::SetKillSwitch {
+                enabled: true,
+                allow_endpoint: Some("1.2.3.4:1637".into()),
+                allow_lan: true,
+            }
+        );
+        assert_eq!(
+            parse_request(r#"{"op":"set_kill_switch","enabled":false}"#).unwrap(),
+            Request::SetKillSwitch {
+                enabled: false,
+                allow_endpoint: None,
+                allow_lan: false,
+            }
+        );
+        assert_eq!(
+            parse_request(r#"{"op":"kill_switch_status"}"#).unwrap(),
+            Request::KillSwitchStatus
+        );
     }
 
     #[test]
@@ -814,6 +880,9 @@ mod tests {
         assert!(with_stats.contains(r#""endpoint":"1.2.3.4:1637""#));
         assert!(with_stats.contains(r#""handshake_epoch":7"#));
         assert!(with_stats.contains(r#""rx_bytes":2"#));
+
+        let with_ks = serde_json::to_string(&Response::with_kill_switch(true)).unwrap();
+        assert_eq!(with_ks, r#"{"ok":true,"kill_switch_active":true}"#);
     }
 
     #[test]
@@ -935,8 +1004,9 @@ mod linux {
 
         let unit = format!(
             "[Unit]\nDescription={SERVICE_DISPLAY}\nAfter=network-online.target\nWants=network-online.target\n\n\
-             [Service]\nType=simple\nExecStart={}\nRestart=on-failure\nRestartSec=2\n\n\
+             [Service]\nType=simple\nExecStart={}\nExecStopPost=-{} --unlock\nRestart=on-failure\nRestartSec=2\n\n\
              [Install]\nWantedBy=multi-user.target\n",
+            exe.display(),
             exe.display()
         );
 
@@ -949,6 +1019,7 @@ mod linux {
 
     pub fn uninstall_self() -> Result<(), String> {
         let _ = systemctl(&["disable", "--now", UNIT_NAME]);
+        let _ = crate::killswitch::clear();
         let _ = std::fs::remove_file(UNIT_PATH);
         let _ = systemctl(&["daemon-reload"]);
         let _ = std::fs::remove_file(SOCKET_PATH);
@@ -968,7 +1039,9 @@ mod linux {
     }
 
     pub fn stop_self() -> Result<(), String> {
-        systemctl(&["stop", UNIT_NAME]).map(|_| ())
+        let res = systemctl(&["stop", UNIT_NAME]).map(|_| ());
+        let _ = crate::killswitch::clear();
+        res
     }
 
     pub fn restart_self() -> Result<(), String> {
@@ -1042,6 +1115,16 @@ mod linux {
             } else {
                 eprintln!("service is not answering on {SOCKET_PATH}");
                 std::process::exit(1);
+            }
+            return;
+        }
+        if has("--unlock") {
+            match crate::killswitch::clear() {
+                Ok(()) => println!("kill switch cleared"),
+                Err(err) => {
+                    eprintln!("unlock failed: {err}");
+                    std::process::exit(1);
+                }
             }
             return;
         }

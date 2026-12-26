@@ -29,6 +29,7 @@ const idle: TunnelSnapshot = {
   rx_bytes: null,
   tx_bytes: null,
   error: null,
+  kill_switch_active: false,
 }
 
 const MAX_SAMPLES = 300
@@ -375,6 +376,39 @@ export const App = () => {
     }
   }
 
+  const toggle_kill_switch = async (enabled: boolean) => {
+    set_busy(true)
+    try {
+      set_settings(await api.setKillSwitch(enabled))
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const toggle_allow_lan = async (enabled: boolean) => {
+    set_busy(true)
+    try {
+      set_settings(await api.setAllowLan(enabled))
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
+  const unlock_network = async () => {
+    set_busy(true)
+    try {
+      set_snapshot(await api.unlockNetwork())
+    } catch (e) {
+      set_error(String(e))
+    } finally {
+      set_busy(false)
+    }
+  }
+
   const service_control = async (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => {
     set_busy(true)
     try {
@@ -518,6 +552,9 @@ export const App = () => {
             }
             on_wg_port={(port) => void apply_wg_port(port)}
             on_auto_failover={(enabled) => void toggle_auto_failover(enabled)}
+            on_kill_switch={(enabled) => void toggle_kill_switch(enabled)}
+            on_allow_lan={(enabled) => void toggle_allow_lan(enabled)}
+            on_unlock_network={() => void unlock_network()}
             on_check_updates={() => void check_updates()}
             update_info={update_info}
             checking_update={checking_update}
