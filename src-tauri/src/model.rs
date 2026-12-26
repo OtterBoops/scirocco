@@ -109,6 +109,7 @@ pub struct Settings {
     pub auto_failover: bool,
     pub kill_switch: bool,
     pub allow_lan: bool,
+    pub notify_on_failover: bool,
     pub has_private_key: bool,
     pub has_preshared_key: bool,
     pub address: String,
@@ -136,6 +137,13 @@ pub struct TunnelSnapshot {
     pub tx_bytes: Option<u64>,
     pub error: Option<String>,
     pub kill_switch_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelEvent {
+    pub ts: u64,
+    pub kind: String,
+    pub message: String,
 }
 
 pub fn presets() -> Vec<Preset> {
