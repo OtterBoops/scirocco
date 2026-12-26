@@ -7,6 +7,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::model::{Preset, Target, WgProfile};
 
+pub const APP_IDENTIFIER: &str = "space.ottr.scirocco";
 pub const TUNNEL_NAME: &str = "scirocco";
 pub const ALLOWED_WG_PORTS: [u16; 4] = [1637, 443, 51820, 2018];
 pub const DEFAULT_WG_PORT: u16 = 1637;
@@ -158,15 +159,119 @@ pub fn default_template() -> PathBuf {
     home().join("Downloads").join(DEFAULT_TEMPLATE_FILE)
 }
 
+#[cfg(windows)]
+pub fn app_config_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join(APP_IDENTIFIER))
+        .unwrap_or_else(|| home().join(".scirocco"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn app_config_dir() -> PathBuf {
+    let base = home();
+    if base.as_os_str().is_empty() {
+        return PathBuf::from(".scirocco");
+    }
+    base.join("Library")
+        .join("Application Support")
+        .join(APP_IDENTIFIER)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn app_config_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return path.join(APP_IDENTIFIER);
+        }
+    }
+    let base = home();
+    if base.as_os_str().is_empty() {
+        return PathBuf::from(".scirocco");
+    }
+    base.join(".config").join(APP_IDENTIFIER)
+}
+
+#[cfg(all(not(windows), not(unix)))]
+pub fn app_config_dir() -> PathBuf {
+    home().join(".scirocco")
+}
+
+#[cfg(windows)]
+pub fn app_local_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join(APP_IDENTIFIER))
+        .unwrap_or_else(|| home().join(".scirocco"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn app_local_data_dir() -> PathBuf {
+    app_config_dir()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn app_local_data_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return path.join(APP_IDENTIFIER);
+        }
+    }
+    let base = home();
+    if base.as_os_str().is_empty() {
+        return PathBuf::from(".scirocco");
+    }
+    base.join(".local").join("share").join(APP_IDENTIFIER)
+}
+
+#[cfg(all(not(windows), not(unix)))]
+pub fn app_local_data_dir() -> PathBuf {
+    home().join(".scirocco")
+}
+
+pub fn default_settings_file() -> PathBuf {
+    app_config_dir().join("settings.json")
+}
+
+pub fn default_runtime_conf_path() -> PathBuf {
+    app_local_data_dir()
+        .join("runtime")
+        .join(format!("{TUNNEL_NAME}.conf"))
+}
+
 pub fn settings_file(app: &AppHandle) -> PathBuf {
     app.path()
         .app_config_dir()
-        .unwrap_or_else(|_| home().join(".scirocco"))
+        .unwrap_or_else(|_| app_config_dir())
         .join("settings.json")
 }
 
 pub fn load(app: &AppHandle) -> Persisted {
     load_from(&settings_file(app))
+}
+
+pub fn load_default() -> Persisted {
+    load_from(&default_settings_file())
+}
+
+pub fn presets_default() -> Vec<Preset> {
+    load_default().presets.unwrap_or_else(crate::model::presets)
+}
+
+pub fn wg_port_default() -> u16 {
+    normalize_wg_port(load_default().wg_port)
+}
+
+pub fn last_target_default() -> Option<Target> {
+    load_default().last_target
+}
+
+pub fn save_last_target_default(target: Option<Target>) -> Result<(), String> {
+    update_settings_at(&default_settings_file(), |current| {
+        current.last_target = target;
+    })
 }
 
 fn load_from(path: &Path) -> Persisted {
@@ -279,11 +384,14 @@ fn save_to(path: &Path, value: &Persisted) -> Result<(), String> {
 }
 
 fn update_settings(app: &AppHandle, f: impl FnOnce(&mut Persisted)) -> Result<(), String> {
+    update_settings_at(&settings_file(app), f)
+}
+
+fn update_settings_at(path: &Path, f: impl FnOnce(&mut Persisted)) -> Result<(), String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = settings_file(app);
-    let mut current = load_from_unlocked(&path);
+    let mut current = load_from_unlocked(path);
     f(&mut current);
-    save_to_unlocked(&path, &current)
+    save_to_unlocked(path, &current)
 }
 
 fn save_to_unlocked(path: &Path, value: &Persisted) -> Result<(), String> {
@@ -356,16 +464,23 @@ pub fn sanitize_presets(presets: Vec<Preset>) -> Result<Vec<Preset>, String> {
 }
 
 pub fn profile(app: &AppHandle) -> Option<WgProfile> {
+    profile_from(&settings_file(app))
+}
+
+pub fn profile_default() -> Option<WgProfile> {
+    profile_from(&default_settings_file())
+}
+
+pub fn profile_from(path: &Path) -> Option<WgProfile> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = settings_file(app);
-    let mut stored = load_from_unlocked(&path);
+    let mut stored = load_from_unlocked(path);
     if let Some(profile) = stored.profile {
         return Some(profile);
     }
 
     let migrated = migrate_from_template(&stored)?;
     stored.profile = Some(migrated.clone());
-    let _ = save_to_unlocked(&path, &stored);
+    let _ = save_to_unlocked(path, &stored);
     Some(migrated)
 }
 
@@ -417,7 +532,7 @@ pub fn runtime_conf_path(app: &AppHandle) -> PathBuf {
     let dir = app
         .path()
         .app_local_data_dir()
-        .unwrap_or_else(|_| home().join(".scirocco"))
+        .unwrap_or_else(|_| app_local_data_dir())
         .join("runtime");
     dir.join(format!("{TUNNEL_NAME}.conf"))
 }
@@ -551,10 +666,21 @@ pub fn write_runtime(
     profile: &WgProfile,
     endpoint: &str,
 ) -> Result<PathBuf, String> {
+    write_runtime_to(&runtime_conf_path(app), profile, endpoint)
+}
+
+pub fn write_runtime_default(profile: &WgProfile, endpoint: &str) -> Result<PathBuf, String> {
+    write_runtime_to(&default_runtime_conf_path(), profile, endpoint)
+}
+
+pub fn write_runtime_to(
+    path: &Path,
+    profile: &WgProfile,
+    endpoint: &str,
+) -> Result<PathBuf, String> {
     let body = render_conf(profile, endpoint)?;
-    let path = runtime_conf_path(app);
-    write_runtime_conf(&path, &body)?;
-    Ok(path)
+    write_runtime_conf(path, &body)?;
+    Ok(path.to_path_buf())
 }
 
 fn write_runtime_conf(path: &Path, body: &str) -> Result<(), String> {
@@ -1052,5 +1178,50 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("loosen");
         save_to(&path, &settings).expect("resave settings");
         assert_eq!(mode_of(&path), 0o600);
+    }
+
+    #[test]
+    fn default_paths_use_expected_filenames() {
+        let settings = default_settings_file();
+        assert_eq!(
+            settings.file_name().and_then(|n| n.to_str()),
+            Some("settings.json")
+        );
+        let runtime = default_runtime_conf_path();
+        assert_eq!(
+            runtime.file_name().and_then(|n| n.to_str()),
+            Some("scirocco.conf")
+        );
+        assert_eq!(
+            runtime
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("runtime")
+        );
+    }
+
+    #[test]
+    fn profile_and_runtime_work_without_app_handle() {
+        let temp = TempDir::new("standalone-config");
+        let settings_path = temp.0.join("settings.json");
+        let runtime_path = temp.0.join("runtime").join("scirocco.conf");
+
+        let parsed = parse_conf(TEMPLATE).expect("parse");
+        let persisted = Persisted {
+            profile: Some(parsed.clone()),
+            ..Default::default()
+        };
+        save_to(&settings_path, &persisted).expect("save");
+
+        let loaded = profile_from(&settings_path).expect("profile");
+        assert_eq!(loaded, parsed);
+
+        let written =
+            write_runtime_to(&runtime_path, &loaded, "198.54.129.54:443").expect("write runtime");
+        assert_eq!(written, runtime_path);
+        let body = std::fs::read_to_string(&runtime_path).expect("read runtime");
+        assert!(body.contains("Endpoint = 198.54.129.54:443"));
+        assert!(body.contains("PrivateKey = test-private"));
     }
 }

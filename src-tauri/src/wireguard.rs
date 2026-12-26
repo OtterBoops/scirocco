@@ -10,8 +10,10 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     pub handshake_epoch: Option<u64>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -216,23 +218,31 @@ pub fn show(tools: &Tools, name: &str) -> Result<PeerStats, String> {
 
 pub fn parse_dump(dump: &str) -> PeerStats {
     let mut stats = PeerStats::default();
+    let mut latest_handshake = 0u64;
 
     for line in dump.lines().skip(1) {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 8 {
             continue;
         }
+        let endpoint = {
+            let raw = fields[2].trim();
+            (!raw.is_empty() && raw != "(none)").then(|| raw.to_string())
+        };
         let handshake = fields[4].parse::<u64>().unwrap_or(0);
-        if handshake > stats.handshake_epoch.unwrap_or(0) {
+        if handshake > latest_handshake {
+            latest_handshake = handshake;
             stats.handshake_epoch = Some(handshake);
+            if endpoint.is_some() {
+                stats.endpoint = endpoint;
+            }
+        } else if stats.endpoint.is_none() && endpoint.is_some() {
+            stats.endpoint = endpoint;
         }
         stats.rx_bytes += fields[5].parse::<u64>().unwrap_or(0);
         stats.tx_bytes += fields[6].parse::<u64>().unwrap_or(0);
     }
 
-    if stats.handshake_epoch == Some(0) {
-        stats.handshake_epoch = None;
-    }
     stats
 }
 
@@ -352,6 +362,7 @@ mod tests {
                     peerA\tpsk\t1.2.3.4:1637\t0.0.0.0/0\t1700000000\t1024\t2048\t25\n\
                     peerB\tpsk\t5.6.7.8:1637\t0.0.0.0/0\t1700000500\t512\t256\t25\n";
         let stats = parse_dump(dump);
+        assert_eq!(stats.endpoint.as_deref(), Some("5.6.7.8:1637"));
         assert_eq!(stats.handshake_epoch, Some(1_700_000_500));
         assert_eq!(stats.rx_bytes, 1536);
         assert_eq!(stats.tx_bytes, 2304);
@@ -361,8 +372,17 @@ mod tests {
     fn a_zero_handshake_reads_as_never() {
         let dump = "priv\tpub\t51820\toff\npeer\tpsk\t1.2.3.4:1637\t0.0.0.0/0\t0\t0\t0\t25\n";
         let stats = parse_dump(dump);
+        assert_eq!(stats.endpoint.as_deref(), Some("1.2.3.4:1637"));
         assert_eq!(stats.handshake_epoch, None);
         assert_eq!(stats.rx_bytes, 0);
+    }
+
+    #[test]
+    fn a_none_endpoint_parses_as_absent() {
+        let dump = "priv\tpub\t51820\toff\npeer\tpsk\t(none)\t0.0.0.0/0\t0\t0\t0\t25\n";
+        let stats = parse_dump(dump);
+        assert_eq!(stats.endpoint, None);
+        assert_eq!(stats.handshake_epoch, None);
     }
 
     #[test]

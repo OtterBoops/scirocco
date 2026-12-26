@@ -1,7 +1,7 @@
-mod airvpn;
+pub mod airvpn;
 pub mod config;
-mod latency;
-mod model;
+pub mod latency;
+pub mod model;
 mod tray;
 pub mod service;
 mod watchdog;
@@ -700,6 +700,97 @@ async fn control_service(app: AppHandle, action: String) -> Result<EnvInfo, Stri
     Ok(get_env(app))
 }
 
+fn resolve_endpoint_meta(
+    endpoint: &str,
+    servers: &[Server],
+    presets: &[Preset],
+    last_target: Option<&Target>,
+) -> Option<(String, Option<String>)> {
+    if let Some(host) = watchdog::host_of(endpoint) {
+        if let Some(server) = servers
+            .iter()
+            .find(|s| s.ip_v4_in3.eq_ignore_ascii_case(&host))
+        {
+            let region = format!("{} · {}", server.country_name, server.location);
+            return Some((server.public_name.clone(), Some(region)));
+        }
+    }
+    if let Some(preset) = presets
+        .iter()
+        .find(|p| p.endpoint.eq_ignore_ascii_case(endpoint))
+    {
+        let region = (!preset.region.is_empty()).then(|| preset.region.clone());
+        return Some((preset.label.clone(), region));
+    }
+    if let Some(target) = last_target.filter(|t| t.endpoint.eq_ignore_ascii_case(endpoint)) {
+        let region = (!target.region.is_empty()).then(|| target.region.clone());
+        return Some((target.label.clone(), region));
+    }
+    None
+}
+
+fn is_ip_endpoint(endpoint: &str) -> bool {
+    watchdog::host_of(endpoint)
+        .map(|host| {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            bare.parse::<std::net::IpAddr>().is_ok()
+        })
+        .unwrap_or(false)
+}
+
+fn reconcile_live_stats(
+    state: &ClientState,
+    gen_before: u64,
+    stats: &PeerStats,
+    servers: &[Server],
+    presets: &[Preset],
+    last_target: Option<&Target>,
+) -> Option<u64> {
+    let mut transitioned = None;
+    state.update(|rt| {
+        if rt.generation != gen_before {
+            return;
+        }
+        let idle =
+            rt.state.is_empty() || matches!(rt.state.as_str(), "disconnected" | "error");
+        let endpoint_changed = match (rt.endpoint.as_deref(), stats.endpoint.as_deref()) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(current), Some(live)) => !current.eq_ignore_ascii_case(live),
+        };
+
+        if idle || (rt.state == "connected" && endpoint_changed) {
+            let prev_was_hostname = rt
+                .endpoint
+                .as_deref()
+                .map(|ep| !is_ip_endpoint(ep))
+                .unwrap_or(false);
+
+            rt.generation = rt.generation.wrapping_add(1);
+            rt.state = "connected".into();
+            rt.error = None;
+            rt.connected_at = Some(Instant::now());
+            if let Some(live) = stats.endpoint.as_deref() {
+                rt.endpoint = Some(live.to_string());
+                if let Some((label, location)) =
+                    resolve_endpoint_meta(live, servers, presets, last_target)
+                {
+                    rt.server_label = Some(label);
+                    rt.location = location;
+                } else if idle || !prev_was_hostname {
+                    rt.server_label = Some(live.to_string());
+                    rt.location = None;
+                }
+            }
+            if !idle && endpoint_changed {
+                rt.public_ip = None;
+            }
+            transitioned = Some(rt.generation);
+        }
+    });
+    transitioned
+}
+
 #[tauri::command]
 async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
@@ -714,21 +805,44 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
 
     match probe {
         Ok(stats) => {
-            let mut transitioned = None;
-            state.update(|rt| {
-                let idle = rt.state.is_empty()
-                    || matches!(rt.state.as_str(), "disconnected" | "error");
-                if rt.generation == gen_before && idle {
-                    rt.generation = rt.generation.wrapping_add(1);
-                    rt.state = "connected".into();
-                    rt.error = None;
-                    transitioned = Some(rt.generation);
+            let needs_reconcile = {
+                let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                if rt.generation != gen_before {
+                    false
+                } else {
+                    let idle = rt.state.is_empty()
+                        || matches!(rt.state.as_str(), "disconnected" | "error");
+                    let endpoint_changed =
+                        match (rt.endpoint.as_deref(), stats.endpoint.as_deref()) {
+                            (_, None) => false,
+                            (None, Some(_)) => true,
+                            (Some(current), Some(live)) => !current.eq_ignore_ascii_case(live),
+                        };
+                    idle || (rt.state == "connected" && endpoint_changed)
                 }
-            });
+            };
+            let transitioned = if needs_reconcile {
+                let (servers, _) = state.cached_servers();
+                let presets = config::presets(&app);
+                let last_target = config::last_target(&app);
+                reconcile_live_stats(
+                    &state,
+                    gen_before,
+                    &stats,
+                    &servers,
+                    &presets,
+                    last_target.as_ref(),
+                )
+            } else {
+                None
+            };
             let mut snapshot = state.snapshot();
             if let Some(generation) = transitioned {
                 refresh_tray(&app);
                 spawn_ip_lookup(app.clone(), generation, 0);
+            }
+            if snapshot.endpoint.is_none() {
+                snapshot.endpoint = stats.endpoint.clone();
             }
             snapshot.handshake_age_secs = wireguard::handshake_age(&stats);
             snapshot.rx_bytes = Some(stats.rx_bytes);
@@ -936,5 +1050,65 @@ mod tests {
         assert_eq!(failed.error.as_deref(), Some("wg-quick down failed"));
         assert!(failed.public_ip.is_none());
         assert_eq!(state.snapshot().state, "error");
+    }
+
+    #[test]
+    fn reconcile_live_stats_adopts_external_connect_and_swap() {
+        let state = ClientState::default();
+        let servers = vec![
+            Server {
+                public_name: "Ain".into(),
+                country_name: "Switzerland".into(),
+                country_code: "ch".into(),
+                location: "Zurich".into(),
+                ip_v4_in3: "185.156.175.66".into(),
+                health: "ok".into(),
+                ..Default::default()
+            },
+            Server {
+                public_name: "Albali".into(),
+                country_name: "United States".into(),
+                country_code: "us".into(),
+                location: "Los Angeles".into(),
+                ip_v4_in3: "198.54.129.54".into(),
+                health: "ok".into(),
+                ..Default::default()
+            },
+        ];
+
+        let first = PeerStats {
+            endpoint: Some("185.156.175.66:1637".into()),
+            handshake_epoch: Some(1_700_000_000),
+            rx_bytes: 100,
+            tx_bytes: 200,
+        };
+        let gen1 = reconcile_live_stats(&state, 0, &first, &servers, &[], None)
+            .expect("should adopt external connect");
+        assert_eq!(gen1, 1);
+        let snap1 = state.snapshot();
+        assert_eq!(snap1.state, "connected");
+        assert_eq!(snap1.endpoint.as_deref(), Some("185.156.175.66:1637"));
+        assert_eq!(snap1.server_label.as_deref(), Some("Ain"));
+        assert_eq!(snap1.location.as_deref(), Some("Switzerland · Zurich"));
+
+        // Unchanged endpoint is a no-op
+        assert!(reconcile_live_stats(&state, gen1, &first, &servers, &[], None).is_none());
+
+        // External swap updates endpoint, metadata, and clears stale public IP
+        state.update(|rt| rt.public_ip = Some("185.156.175.66".into()));
+        let swapped = PeerStats {
+            endpoint: Some("198.54.129.54:443".into()),
+            handshake_epoch: Some(1_700_000_050),
+            rx_bytes: 300,
+            tx_bytes: 400,
+        };
+        let gen2 = reconcile_live_stats(&state, gen1, &swapped, &servers, &[], None)
+            .expect("should reconcile external swap");
+        assert_eq!(gen2, 2);
+        let snap2 = state.snapshot();
+        assert_eq!(snap2.endpoint.as_deref(), Some("198.54.129.54:443"));
+        assert_eq!(snap2.server_label.as_deref(), Some("Albali"));
+        assert_eq!(snap2.location.as_deref(), Some("United States · Los Angeles"));
+        assert!(snap2.public_ip.is_none());
     }
 }

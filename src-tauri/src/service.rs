@@ -805,11 +805,13 @@ mod tests {
         assert_eq!(json, r#"{"ok":true}"#);
 
         let with_stats = serde_json::to_string(&Response::with_stats(PeerStats {
+            endpoint: Some("1.2.3.4:1637".into()),
             handshake_epoch: Some(7),
             rx_bytes: 2,
             tx_bytes: 3,
         }))
         .unwrap();
+        assert!(with_stats.contains(r#""endpoint":"1.2.3.4:1637""#));
         assert!(with_stats.contains(r#""handshake_epoch":7"#));
         assert!(with_stats.contains(r#""rx_bytes":2"#));
     }
