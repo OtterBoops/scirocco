@@ -1,3 +1,5 @@
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -11,6 +13,15 @@ pub const APP_IDENTIFIER: &str = "space.ottr.scirocco";
 pub const TUNNEL_NAME: &str = "scirocco";
 pub const ALLOWED_WG_PORTS: [u16; 4] = [1637, 443, 51820, 2018];
 pub const DEFAULT_WG_PORT: u16 = 1637;
+pub const LAN_BYPASS_CIDRS: [&str; 5] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fe80::/10",
+];
+pub const MTU_MIN: u32 = 1280;
+pub const MTU_MAX: u32 = 9000;
 const DEFAULT_TEMPLATE_FILE: &str = "AirVPN_All-servers_UDP-1637-Entry3.conf";
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
@@ -46,10 +57,16 @@ pub struct Persisted {
     pub auto_failover: bool,
     #[serde(default)]
     pub kill_switch: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub allow_lan: bool,
     #[serde(default = "default_true")]
     pub notify_on_failover: bool,
+    #[serde(default)]
+    pub excluded_cidrs: Vec<String>,
+    #[serde(default)]
+    pub dns_override: Option<String>,
+    #[serde(default)]
+    pub mtu_override: Option<u32>,
 }
 
 impl Default for Persisted {
@@ -65,10 +82,21 @@ impl Default for Persisted {
             wg_port: DEFAULT_WG_PORT,
             auto_failover: true,
             kill_switch: false,
-            allow_lan: true,
+            allow_lan: false,
             notify_on_failover: true,
+            excluded_cidrs: Vec::new(),
+            dns_override: None,
+            mtu_override: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutingConfig {
+    pub allow_lan: bool,
+    pub excluded_cidrs: Vec<String>,
+    pub dns_override: Option<String>,
+    pub mtu_override: Option<u32>,
 }
 
 pub const ZOOM_MIN: f64 = 0.85;
@@ -176,6 +204,40 @@ pub fn save_notify_on_failover(app: &AppHandle, enabled: bool) -> Result<bool, S
         current.notify_on_failover = enabled;
     })?;
     Ok(enabled)
+}
+
+pub fn routing_config(app: &AppHandle) -> RoutingConfig {
+    let persisted = load(app);
+    RoutingConfig {
+        allow_lan: persisted.allow_lan,
+        excluded_cidrs: persisted.excluded_cidrs,
+        dns_override: persisted.dns_override,
+        mtu_override: persisted.mtu_override,
+    }
+}
+
+pub fn routing_config_default() -> RoutingConfig {
+    let persisted = load_default();
+    RoutingConfig {
+        allow_lan: persisted.allow_lan,
+        excluded_cidrs: persisted.excluded_cidrs,
+        dns_override: persisted.dns_override,
+        mtu_override: persisted.mtu_override,
+    }
+}
+
+pub fn save_routing_config(
+    app: &AppHandle,
+    routing: RoutingConfig,
+) -> Result<RoutingConfig, String> {
+    let sanitized = sanitize_routing(routing)?;
+    update_settings(app, |current| {
+        current.allow_lan = sanitized.allow_lan;
+        current.excluded_cidrs = sanitized.excluded_cidrs.clone();
+        current.dns_override = sanitized.dns_override.clone();
+        current.mtu_override = sanitized.mtu_override;
+    })?;
+    Ok(sanitized)
 }
 
 pub fn zoom(app: &AppHandle) -> f64 {
@@ -653,16 +715,279 @@ pub fn parse_conf(text: &str) -> Result<WgProfile, String> {
     Ok(profile)
 }
 
-pub fn render_conf(profile: &WgProfile, endpoint: &str) -> Result<String, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cidr {
+    V4(u32, u8),
+    V6(u128, u8),
+}
+
+impl fmt::Display for Cidr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4(net, prefix) => write!(f, "{}/{prefix}", Ipv4Addr::from(net)),
+            Self::V6(net, prefix) => write!(f, "{}/{prefix}", Ipv6Addr::from(net)),
+        }
+    }
+}
+
+fn mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        !0u32 << (32 - prefix)
+    }
+}
+
+fn mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        !0u128 << (128 - prefix)
+    }
+}
+
+fn parse_cidr(raw: &str) -> Result<Cidr, String> {
+    let trimmed = raw.trim();
+    let (ip_str, prefix_str) = trimmed
+        .split_once('/')
+        .ok_or_else(|| format!("Invalid CIDR (missing prefix length): {trimmed}"))?;
+    let addr: IpAddr = ip_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid IP address in CIDR: {trimmed}"))?;
+    let prefix: u8 = prefix_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid prefix length in CIDR: {trimmed}"))?;
+
+    match addr {
+        IpAddr::V4(v4) => {
+            if prefix > 32 {
+                return Err(format!("IPv4 prefix length must be 0..=32: {trimmed}"));
+            }
+            Ok(Cidr::V4(u32::from(v4) & mask_v4(prefix), prefix))
+        }
+        IpAddr::V6(v6) => {
+            if prefix > 128 {
+                return Err(format!("IPv6 prefix length must be 0..=128: {trimmed}"));
+            }
+            Ok(Cidr::V6(u128::from(v6) & mask_v6(prefix), prefix))
+        }
+    }
+}
+
+fn subtract_v4(block: (u32, u8), exclude: (u32, u8)) -> Vec<(u32, u8)> {
+    let (a_net, a_prefix) = block;
+    let (b_net, b_prefix) = exclude;
+    let common = mask_v4(a_prefix.min(b_prefix));
+    if (a_net & common) != (b_net & common) {
+        return vec![block];
+    }
+    if b_prefix <= a_prefix {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(usize::from(b_prefix - a_prefix));
+    let mut cur_net = a_net;
+    let mut cur_prefix = a_prefix;
+    while cur_prefix < b_prefix {
+        let next_prefix = cur_prefix + 1;
+        let bit = 1u32 << (32 - next_prefix);
+        if (b_net & bit) == 0 {
+            out.push((cur_net | bit, next_prefix));
+        } else {
+            out.push((cur_net, next_prefix));
+            cur_net |= bit;
+        }
+        cur_prefix = next_prefix;
+    }
+    out
+}
+
+fn subtract_v6(block: (u128, u8), exclude: (u128, u8)) -> Vec<(u128, u8)> {
+    let (a_net, a_prefix) = block;
+    let (b_net, b_prefix) = exclude;
+    let common = mask_v6(a_prefix.min(b_prefix));
+    if (a_net & common) != (b_net & common) {
+        return vec![block];
+    }
+    if b_prefix <= a_prefix {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(usize::from(b_prefix - a_prefix));
+    let mut cur_net = a_net;
+    let mut cur_prefix = a_prefix;
+    while cur_prefix < b_prefix {
+        let next_prefix = cur_prefix + 1;
+        let bit = 1u128 << (128 - next_prefix);
+        if (b_net & bit) == 0 {
+            out.push((cur_net | bit, next_prefix));
+        } else {
+            out.push((cur_net, next_prefix));
+            cur_net |= bit;
+        }
+        cur_prefix = next_prefix;
+    }
+    out
+}
+
+fn subtract_all_v4(excludes: &[(u32, u8)]) -> Vec<(u32, u8)> {
+    let mut blocks = vec![(0u32, 0u8)];
+    for &ex in excludes {
+        let mut next = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            next.extend(subtract_v4(block, ex));
+        }
+        blocks = next;
+        if blocks.is_empty() {
+            break;
+        }
+    }
+    blocks.sort_unstable();
+    blocks
+}
+
+fn subtract_all_v6(excludes: &[(u128, u8)]) -> Vec<(u128, u8)> {
+    let mut blocks = vec![(0u128, 0u8)];
+    for &ex in excludes {
+        let mut next = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            next.extend(subtract_v6(block, ex));
+        }
+        blocks = next;
+        if blocks.is_empty() {
+            break;
+        }
+    }
+    blocks.sort_unstable();
+    blocks
+}
+
+pub fn compute_allowed_ips(allow_lan: bool, excluded_cidrs: &[String]) -> Result<String, String> {
+    let mut v4_excludes = Vec::new();
+    let mut v6_excludes = Vec::new();
+
+    let mut push_cidr = |raw: &str| -> Result<(), String> {
+        match parse_cidr(raw)? {
+            Cidr::V4(net, prefix) => v4_excludes.push((net, prefix)),
+            Cidr::V6(net, prefix) => v6_excludes.push((net, prefix)),
+        }
+        Ok(())
+    };
+
+    if allow_lan {
+        for cidr in LAN_BYPASS_CIDRS {
+            push_cidr(cidr)?;
+        }
+    }
+
+    for raw in excluded_cidrs {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            push_cidr(trimmed)?;
+        }
+    }
+
+    if v4_excludes.is_empty() && v6_excludes.is_empty() {
+        return Ok(crate::model::AIRVPN_ALLOWED_IPS.to_string());
+    }
+
+    let mut parts = Vec::new();
+    for (net, prefix) in subtract_all_v4(&v4_excludes) {
+        parts.push(Cidr::V4(net, prefix).to_string());
+    }
+    for (net, prefix) in subtract_all_v6(&v6_excludes) {
+        parts.push(Cidr::V6(net, prefix).to_string());
+    }
+
+    if parts.is_empty() {
+        return Err("Excluded CIDRs cannot block all traffic".into());
+    }
+
+    Ok(parts.join(", "))
+}
+
+fn sanitize_dns_override(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    check_no_control_chars("DNS", trimmed)?;
+    let mut servers = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let ip: IpAddr = token
+            .parse()
+            .map_err(|_| format!("Invalid DNS server address: {token}"))?;
+        servers.push(ip.to_string());
+    }
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(servers.join(", ")))
+}
+
+fn validate_mtu_override(mtu: Option<u32>) -> Result<Option<u32>, String> {
+    if let Some(value) = mtu {
+        if !(MTU_MIN..=MTU_MAX).contains(&value) {
+            return Err(format!("MTU must be between {MTU_MIN} and {MTU_MAX}"));
+        }
+    }
+    Ok(mtu)
+}
+
+pub fn sanitize_routing(routing: RoutingConfig) -> Result<RoutingConfig, String> {
+    let mut excluded_cidrs = Vec::with_capacity(routing.excluded_cidrs.len());
+    for raw in routing.excluded_cidrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        check_no_control_chars("Excluded CIDR", trimmed)?;
+        let normalized = parse_cidr(trimmed)?.to_string();
+        if !excluded_cidrs.contains(&normalized) {
+            excluded_cidrs.push(normalized);
+        }
+    }
+    let dns_override = sanitize_dns_override(routing.dns_override)?;
+    let mtu_override = validate_mtu_override(routing.mtu_override)?;
+    let _ = compute_allowed_ips(routing.allow_lan, &excluded_cidrs)?;
+    Ok(RoutingConfig {
+        allow_lan: routing.allow_lan,
+        excluded_cidrs,
+        dns_override,
+        mtu_override,
+    })
+}
+
+pub fn render_conf(
+    profile: &WgProfile,
+    endpoint: &str,
+    routing: &RoutingConfig,
+) -> Result<String, String> {
     validate_profile(profile)?;
+    let routing = sanitize_routing(routing.clone())?;
     let endpoint = validate_endpoint(endpoint)?;
+    let allowed_ips = compute_allowed_ips(routing.allow_lan, &routing.excluded_cidrs)?;
 
     let public_key = profile
         .public_key
         .as_deref()
         .unwrap_or(crate::model::AIRVPN_PUBLIC_KEY);
-    let dns = profile.dns.as_deref().unwrap_or(crate::model::AIRVPN_DNS);
-    let mtu = profile.mtu.unwrap_or(crate::model::AIRVPN_MTU);
+    let dns = routing
+        .dns_override
+        .as_deref()
+        .or(profile.dns.as_deref())
+        .unwrap_or(crate::model::AIRVPN_DNS);
+    let mtu = routing
+        .mtu_override
+        .or(profile.mtu)
+        .unwrap_or(crate::model::AIRVPN_MTU);
     let keepalive = profile.keepalive.unwrap_or(crate::model::AIRVPN_KEEPALIVE);
 
     let mut out = String::new();
@@ -677,12 +1002,12 @@ pub fn render_conf(profile: &WgProfile, endpoint: &str) -> Result<String, String
         out.push_str(&format!("PresharedKey = {preshared}\n"));
     }
     out.push_str(&format!("Endpoint = {endpoint}\n"));
-    out.push_str(&format!("AllowedIPs = {}\n", crate::model::AIRVPN_ALLOWED_IPS));
+    out.push_str(&format!("AllowedIPs = {allowed_ips}\n"));
     out.push_str(&format!("PersistentKeepalive = {keepalive}\n"));
     Ok(out)
 }
 
-pub fn fingerprint(profile: &WgProfile) -> String {
+pub fn fingerprint(profile: &WgProfile, routing: &RoutingConfig) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |bytes: &[u8]| {
         for byte in bytes {
@@ -700,6 +1025,13 @@ pub fn fingerprint(profile: &WgProfile) -> String {
     mix(profile.dns.as_deref().unwrap_or("").as_bytes());
     mix(&profile.mtu.unwrap_or(0).to_le_bytes());
     mix(&profile.keepalive.unwrap_or(0).to_le_bytes());
+    mix(&[u8::from(routing.allow_lan)]);
+    mix(&(routing.excluded_cidrs.len() as u64).to_le_bytes());
+    for cidr in &routing.excluded_cidrs {
+        mix(cidr.as_bytes());
+    }
+    mix(routing.dns_override.as_deref().unwrap_or("").as_bytes());
+    mix(&routing.mtu_override.unwrap_or(0).to_le_bytes());
     format!("{hash:016x}")
 }
 
@@ -707,20 +1039,23 @@ pub fn write_runtime(
     app: &AppHandle,
     profile: &WgProfile,
     endpoint: &str,
+    routing: &RoutingConfig,
 ) -> Result<PathBuf, String> {
-    write_runtime_to(&runtime_conf_path(app), profile, endpoint)
+    write_runtime_to(&runtime_conf_path(app), profile, endpoint, routing)
 }
 
 pub fn write_runtime_default(profile: &WgProfile, endpoint: &str) -> Result<PathBuf, String> {
-    write_runtime_to(&default_runtime_conf_path(), profile, endpoint)
+    let routing = routing_config_default();
+    write_runtime_to(&default_runtime_conf_path(), profile, endpoint, &routing)
 }
 
 pub fn write_runtime_to(
     path: &Path,
     profile: &WgProfile,
     endpoint: &str,
+    routing: &RoutingConfig,
 ) -> Result<PathBuf, String> {
-    let body = render_conf(profile, endpoint)?;
+    let body = render_conf(profile, endpoint, routing)?;
     write_runtime_conf(path, &body)?;
     Ok(path.to_path_buf())
 }
@@ -792,7 +1127,7 @@ mod tests {
             address: "10.0.0.2/32".into(),
             ..Default::default()
         };
-        let conf = render_conf(&profile, "1.2.3.4:1637").expect("render");
+        let conf = render_conf(&profile, "1.2.3.4:1637", &RoutingConfig::default()).expect("render");
 
         assert!(conf.contains("Endpoint = 1.2.3.4:1637"));
         assert!(conf.contains(crate::model::AIRVPN_PUBLIC_KEY));
@@ -806,7 +1141,8 @@ mod tests {
     #[test]
     fn renders_a_parsed_conf_with_its_own_peer_key() {
         let profile = parse_conf(TEMPLATE).expect("parse");
-        let conf = render_conf(&profile, "198.54.129.54:1637").expect("render");
+        let conf = render_conf(&profile, "198.54.129.54:1637", &RoutingConfig::default())
+            .expect("render");
         assert!(conf.contains("PublicKey = test-public"));
         assert!(conf.contains("PresharedKey = test-shared"));
         assert!(conf.contains("Endpoint = 198.54.129.54:1637"));
@@ -845,17 +1181,17 @@ mod tests {
         assert_eq!(defaults.wg_port, DEFAULT_WG_PORT);
         assert!(defaults.auto_failover);
         assert!(!defaults.kill_switch);
-        assert!(defaults.allow_lan);
+        assert!(!defaults.allow_lan);
         assert!(defaults.notify_on_failover);
 
         let custom: Persisted = serde_json::from_str(
-            r#"{"wg_port":2018,"auto_failover":false,"kill_switch":true,"allow_lan":false,"notify_on_failover":false}"#,
+            r#"{"wg_port":2018,"auto_failover":false,"kill_switch":true,"allow_lan":true,"notify_on_failover":false}"#,
         )
         .expect("parse");
         assert_eq!(custom.wg_port, 2018);
         assert!(!custom.auto_failover);
         assert!(custom.kill_switch);
-        assert!(!custom.allow_lan);
+        assert!(custom.allow_lan);
         assert!(!custom.notify_on_failover);
     }
 
@@ -925,63 +1261,246 @@ mod tests {
     #[test]
     fn fingerprint_tracks_the_credentials() {
         let base = parse_conf(TEMPLATE).expect("parse");
+        let routing = RoutingConfig::default();
 
         let mut new_key = base.clone();
         new_key.private_key = "another-private".into();
-        assert_ne!(fingerprint(&base), fingerprint(&new_key));
+        assert_ne!(fingerprint(&base, &routing), fingerprint(&new_key, &routing));
 
         let mut new_address = base.clone();
         new_address.address = "10.0.0.3/32".into();
-        assert_ne!(fingerprint(&base), fingerprint(&new_address));
+        assert_ne!(
+            fingerprint(&base, &routing),
+            fingerprint(&new_address, &routing)
+        );
 
         let mut new_preshared = base.clone();
         new_preshared.preshared_key = Some("another-shared".into());
-        assert_ne!(fingerprint(&base), fingerprint(&new_preshared));
+        assert_ne!(
+            fingerprint(&base, &routing),
+            fingerprint(&new_preshared, &routing)
+        );
 
         let mut new_dns = base.clone();
         new_dns.dns = Some("1.1.1.1".into());
-        assert_ne!(fingerprint(&base), fingerprint(&new_dns));
+        assert_ne!(fingerprint(&base, &routing), fingerprint(&new_dns, &routing));
 
         let mut new_mtu = base.clone();
         new_mtu.mtu = Some(1420);
-        assert_ne!(fingerprint(&base), fingerprint(&new_mtu));
+        assert_ne!(fingerprint(&base, &routing), fingerprint(&new_mtu, &routing));
 
         let mut new_keepalive = base.clone();
         new_keepalive.keepalive = Some(25);
-        assert_ne!(fingerprint(&base), fingerprint(&new_keepalive));
+        assert_ne!(
+            fingerprint(&base, &routing),
+            fingerprint(&new_keepalive, &routing)
+        );
+    }
+
+    #[test]
+    fn fingerprint_tracks_routing_and_overrides() {
+        let base = parse_conf(TEMPLATE).expect("parse");
+        let default_routing = RoutingConfig::default();
+
+        let lan = RoutingConfig {
+            allow_lan: true,
+            ..Default::default()
+        };
+        assert_ne!(
+            fingerprint(&base, &default_routing),
+            fingerprint(&base, &lan)
+        );
+
+        let excluded = RoutingConfig {
+            excluded_cidrs: vec!["100.64.0.0/10".into()],
+            ..Default::default()
+        };
+        assert_ne!(
+            fingerprint(&base, &default_routing),
+            fingerprint(&base, &excluded)
+        );
+
+        let dns = RoutingConfig {
+            dns_override: Some("1.1.1.1".into()),
+            ..Default::default()
+        };
+        assert_ne!(
+            fingerprint(&base, &default_routing),
+            fingerprint(&base, &dns)
+        );
+
+        let mtu = RoutingConfig {
+            mtu_override: Some(1420),
+            ..Default::default()
+        };
+        assert_ne!(
+            fingerprint(&base, &default_routing),
+            fingerprint(&base, &mtu)
+        );
     }
 
     #[test]
     fn rejects_control_chars_in_profile_fields() {
         let base = parse_conf(TEMPLATE).expect("parse");
+        let routing = RoutingConfig::default();
 
         let mut bad_key = base.clone();
         bad_key.private_key.push_str("\nPostUp = evil");
-        assert!(render_conf(&bad_key, "1.2.3.4:1637").is_err());
+        assert!(render_conf(&bad_key, "1.2.3.4:1637", &routing).is_err());
 
         let mut bad_addr = base.clone();
         bad_addr.address.push_str("\r\nPostUp = evil");
-        assert!(render_conf(&bad_addr, "1.2.3.4:1637").is_err());
+        assert!(render_conf(&bad_addr, "1.2.3.4:1637", &routing).is_err());
 
         let mut bad_dns = base.clone();
         bad_dns.dns = Some("10.128.0.1\nPostUp = evil".into());
-        assert!(render_conf(&bad_dns, "1.2.3.4:1637").is_err());
+        assert!(render_conf(&bad_dns, "1.2.3.4:1637", &routing).is_err());
     }
 
     #[test]
     fn fingerprint_survives_an_endpoint_edit() {
         let base = parse_conf(TEMPLATE).expect("parse");
+        let routing = RoutingConfig::default();
         let moved = parse_conf(&TEMPLATE.replace(
             "earth3.vpn.airdns.org:1637",
             "198.54.129.54:1637",
         ))
         .expect("parse");
 
-        assert_eq!(fingerprint(&base), fingerprint(&moved));
+        assert_eq!(fingerprint(&base, &routing), fingerprint(&moved, &routing));
         assert_ne!(
-            render_conf(&base, "1.1.1.1:1637").expect("render"),
-            render_conf(&moved, "2.2.2.2:1637").expect("render")
+            render_conf(&base, "1.1.1.1:1637", &routing).expect("render"),
+            render_conf(&moved, "2.2.2.2:1637", &routing).expect("render")
         );
+    }
+
+    #[test]
+    fn compute_allowed_ips_defaults_when_no_exclusions() {
+        assert_eq!(
+            compute_allowed_ips(false, &[]).expect("default"),
+            "0.0.0.0/0, ::/0"
+        );
+    }
+
+    #[test]
+    fn compute_allowed_ips_subtracts_single_v4_and_v6_cidrs() {
+        assert_eq!(
+            compute_allowed_ips(false, &["128.0.0.0/1".into()]).expect("v4 half"),
+            "0.0.0.0/1, ::/0"
+        );
+        assert_eq!(
+            compute_allowed_ips(false, &["8000::/1".into()]).expect("v6 half"),
+            "0.0.0.0/0, ::/1"
+        );
+    }
+
+    #[test]
+    fn compute_allowed_ips_allow_lan_excludes_rfc1918_and_link_local() {
+        let allowed = compute_allowed_ips(true, &[]).expect("allow lan");
+        let cidrs: Vec<Cidr> = allowed
+            .split(',')
+            .map(|part| parse_cidr(part).expect("valid output cidr"))
+            .collect();
+
+        let contains_v4 = |ip: Ipv4Addr| -> bool {
+            let val = u32::from(ip);
+            cidrs.iter().any(|cidr| match *cidr {
+                Cidr::V4(net, prefix) => (val & mask_v4(prefix)) == net,
+                Cidr::V6(_, _) => false,
+            })
+        };
+        let contains_v6 = |ip: Ipv6Addr| -> bool {
+            let val = u128::from(ip);
+            cidrs.iter().any(|cidr| match *cidr {
+                Cidr::V6(net, prefix) => (val & mask_v6(prefix)) == net,
+                Cidr::V4(_, _) => false,
+            })
+        };
+
+        // RFC1918 + link-local must be excluded
+        assert!(!contains_v4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(!contains_v4(Ipv4Addr::new(10, 255, 255, 254)));
+        assert!(!contains_v4(Ipv4Addr::new(172, 16, 0, 1)));
+        assert!(!contains_v4(Ipv4Addr::new(172, 31, 255, 254)));
+        assert!(!contains_v4(Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!contains_v4(Ipv4Addr::new(169, 254, 1, 1)));
+        assert!(!contains_v6("fe80::1".parse().unwrap()));
+
+        // Public IPs and AirVPN IPv6 ULA must remain routed
+        assert!(contains_v4(Ipv4Addr::new(1, 1, 1, 1)));
+        assert!(contains_v4(Ipv4Addr::new(9, 255, 255, 255)));
+        assert!(contains_v4(Ipv4Addr::new(11, 0, 0, 1)));
+        assert!(contains_v4(Ipv4Addr::new(172, 15, 255, 255)));
+        assert!(contains_v4(Ipv4Addr::new(172, 32, 0, 1)));
+        assert!(contains_v4(Ipv4Addr::new(192, 167, 255, 255)));
+        assert!(contains_v4(Ipv4Addr::new(192, 169, 0, 1)));
+        assert!(contains_v6("2606:4700:4700::1111".parse().unwrap()));
+        assert!(contains_v6("fd7d:76ee:e68f:a993::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn render_conf_applies_dns_mtu_and_routing_overrides() {
+        let profile = parse_conf(TEMPLATE).expect("parse");
+        let routing = RoutingConfig {
+            allow_lan: false,
+            excluded_cidrs: vec!["128.0.0.0/1".into()],
+            dns_override: Some("1.1.1.1, 1.0.0.1".into()),
+            mtu_override: Some(1420),
+        };
+        let conf = render_conf(&profile, "1.2.3.4:1637", &routing).expect("render");
+        assert!(conf.contains("DNS = 1.1.1.1, 1.0.0.1\n"));
+        assert!(conf.contains("MTU = 1420\n"));
+        assert!(conf.contains("AllowedIPs = 0.0.0.0/1, ::/0\n"));
+    }
+
+    #[test]
+    fn routing_validation_rejects_bad_inputs() {
+        assert!(sanitize_routing(RoutingConfig {
+            excluded_cidrs: vec!["not-a-cidr".into()],
+            ..Default::default()
+        })
+        .is_err());
+        assert!(sanitize_routing(RoutingConfig {
+            excluded_cidrs: vec!["192.168.1.0/33".into()],
+            ..Default::default()
+        })
+        .is_err());
+        assert!(sanitize_routing(RoutingConfig {
+            excluded_cidrs: vec!["0.0.0.0/0".into(), "::/0".into()],
+            ..Default::default()
+        })
+        .is_err());
+        assert!(sanitize_routing(RoutingConfig {
+            dns_override: Some("not-an-ip".into()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(sanitize_routing(RoutingConfig {
+            dns_override: Some("1.1.1.1\nPostUp = evil".into()),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(sanitize_routing(RoutingConfig {
+            mtu_override: Some(500),
+            ..Default::default()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn routing_fields_default_and_round_trip() {
+        let defaults: Persisted = serde_json::from_str(r#"{"template_path":null}"#).expect("parse");
+        assert!(!defaults.allow_lan);
+        assert!(defaults.excluded_cidrs.is_empty());
+        assert!(defaults.dns_override.is_none());
+        assert!(defaults.mtu_override.is_none());
+
+        let raw = r#"{"allow_lan":true,"excluded_cidrs":["100.64.0.0/10"],"dns_override":"1.1.1.1","mtu_override":1420}"#;
+        let parsed: Persisted = serde_json::from_str(raw).expect("parse");
+        assert!(parsed.allow_lan);
+        assert_eq!(parsed.excluded_cidrs, vec!["100.64.0.0/10"]);
+        assert_eq!(parsed.dns_override.as_deref(), Some("1.1.1.1"));
+        assert_eq!(parsed.mtu_override, Some(1420));
     }
 
     #[test]
@@ -1196,7 +1715,7 @@ mod tests {
         let runtime_dir = temp.0.join("runtime");
         let path = runtime_dir.join(format!("{TUNNEL_NAME}.conf"));
         let profile = parse_conf(TEMPLATE).expect("parse");
-        let body = render_conf(&profile, "1.2.3.4:1637").expect("render");
+        let body = render_conf(&profile, "1.2.3.4:1637", &RoutingConfig::default()).expect("render");
 
         write_runtime_conf(&path, &body).expect("write runtime");
         assert!(body.contains("PrivateKey = test-private"));
@@ -1267,8 +1786,13 @@ mod tests {
         let loaded = profile_from(&settings_path).expect("profile");
         assert_eq!(loaded, parsed);
 
-        let written =
-            write_runtime_to(&runtime_path, &loaded, "198.54.129.54:443").expect("write runtime");
+        let written = write_runtime_to(
+            &runtime_path,
+            &loaded,
+            "198.54.129.54:443",
+            &RoutingConfig::default(),
+        )
+        .expect("write runtime");
         assert_eq!(written, runtime_path);
         let body = std::fs::read_to_string(&runtime_path).expect("read runtime");
         assert!(body.contains("Endpoint = 198.54.129.54:443"));

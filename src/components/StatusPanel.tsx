@@ -118,8 +118,8 @@ const SettingsView = (props: StatusPanelProps) => {
     on_wg_port,
     on_auto_failover,
     on_kill_switch,
-    on_allow_lan,
     on_notify_on_failover,
+    on_routing,
     on_check_updates,
     update_info,
     checking_update,
@@ -129,6 +129,63 @@ const SettingsView = (props: StatusPanelProps) => {
   const needs_service = has_wireguard && !env.service_running && !env.elevated
   const current_zoom = settings?.zoom ?? 1
   const current_port = settings?.wg_port ?? 1637
+
+  const saved_excluded = (settings?.excluded_cidrs ?? []).join(', ')
+  const saved_dns = settings?.dns_override ?? ''
+  const saved_mtu = settings?.mtu_override != null ? String(settings.mtu_override) : ''
+
+  const [excluded_text, set_excluded_text] = useState(saved_excluded)
+  const [dns_text, set_dns_text] = useState(saved_dns)
+  const [mtu_text, set_mtu_text] = useState(saved_mtu)
+  const [routing_error, set_routing_error] = useState<string | null>(null)
+
+  useEffect(() => {
+    set_excluded_text(saved_excluded)
+  }, [saved_excluded])
+
+  useEffect(() => {
+    set_dns_text(saved_dns)
+  }, [saved_dns])
+
+  useEffect(() => {
+    set_mtu_text(saved_mtu)
+  }, [saved_mtu])
+
+  const routing_dirty =
+    excluded_text.trim() !== saved_excluded.trim() ||
+    dns_text.trim() !== saved_dns.trim() ||
+    mtu_text.trim() !== saved_mtu.trim()
+
+  const toggle_allow_lan = async (enabled: boolean) => {
+    set_routing_error(null)
+    const err = await on_routing(
+      enabled,
+      settings?.excluded_cidrs ?? [],
+      settings?.dns_override ?? null,
+      settings?.mtu_override ?? null,
+    )
+    if (err) set_routing_error(err)
+  }
+
+  const save_routing = async () => {
+    set_routing_error(null)
+    const cidrs = excluded_text
+      .split(/[,\n]/)
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0)
+    const dns = dns_text.trim().length > 0 ? dns_text.trim() : null
+    const mtu_trimmed = mtu_text.trim()
+    let mtu: number | null = null
+    if (mtu_trimmed.length > 0) {
+      if (!/^\d+$/.test(mtu_trimmed)) {
+        set_routing_error('MTU must be a positive integer (1280-9000)')
+        return
+      }
+      mtu = Number(mtu_trimmed)
+    }
+    const err = await on_routing(settings?.allow_lan ?? false, cidrs, dns, mtu)
+    if (err) set_routing_error(err)
+  }
 
   return (
     <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
@@ -180,17 +237,86 @@ const SettingsView = (props: StatusPanelProps) => {
             on_change={on_kill_switch}
           />
           <Toggle
-            label="Allow LAN traffic"
-            hint="Permit local network devices and DHCP while the kill switch is active"
-            checked={settings?.allow_lan ?? true}
-            on_change={on_allow_lan}
-          />
-          <Toggle
             label="Notify on failover or drop"
             hint="Show a desktop notification when auto-failover swaps servers or the tunnel drops"
             checked={settings?.notify_on_failover ?? true}
             on_change={on_notify_on_failover}
           />
+        </div>
+      </section>
+
+      <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
+        <div class="text-[15px] font-semibold text-text">Routing & DNS</div>
+        <div class="mt-1">
+          <Toggle
+            first
+            label="Allow local network (LAN)"
+            hint="Bypass the VPN and kill switch for RFC1918 and link-local subnets (10/8, 172.16/12, 192.168/16, 169.254/16, fe80::/10)."
+            checked={settings?.allow_lan ?? false}
+            on_change={(value) => void toggle_allow_lan(value)}
+          />
+        </div>
+
+        <div class="mt-3 space-y-2.5 border-t border-white/[0.06] pt-3">
+          <label class="block">
+            <span class="mb-1 block text-[11px] text-dim">Excluded CIDRs</span>
+            <input
+              type="text"
+              value={excluded_text}
+              spellcheck={false}
+              placeholder="Optional, comma-separated (e.g. 100.64.0.0/10, 203.0.113.5/32)"
+              onInput={(event) => {
+                set_routing_error(null)
+                set_excluded_text(event.currentTarget.value)
+              }}
+              class="w-full rounded-lg border border-white/[0.07] bg-ink/60 px-3 py-2 font-mono text-[11px] text-muted placeholder:text-dim focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
+            />
+          </label>
+
+          <label class="block">
+            <span class="mb-1 block text-[11px] text-dim">DNS override</span>
+            <input
+              type="text"
+              value={dns_text}
+              spellcheck={false}
+              placeholder="Profile / AirVPN default (10.128.0.1, fd7d:76ee:e68f:a993::1)"
+              onInput={(event) => {
+                set_routing_error(null)
+                set_dns_text(event.currentTarget.value)
+              }}
+              class="w-full rounded-lg border border-white/[0.07] bg-ink/60 px-3 py-2 font-mono text-[11px] text-muted placeholder:text-dim focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
+            />
+          </label>
+
+          <label class="block">
+            <span class="mb-1 block text-[11px] text-dim">MTU override</span>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={mtu_text}
+              spellcheck={false}
+              placeholder="Profile / AirVPN default (1320)"
+              onInput={(event) => {
+                set_routing_error(null)
+                set_mtu_text(event.currentTarget.value)
+              }}
+              class="w-full rounded-lg border border-white/[0.07] bg-ink/60 px-3 py-2 font-mono text-[11px] text-muted placeholder:text-dim focus:border-accent/50 focus:outline-none focus:ring-2 focus:ring-accent/20"
+            />
+          </label>
+        </div>
+
+        <div class="mt-3 flex items-center justify-between gap-3">
+          <p class={`text-[11px] leading-relaxed ${routing_error ? 'text-bad' : 'text-dim'}`}>
+            {routing_error ?? 'Changes while connected trigger a clean reconnect.'}
+          </p>
+          <button
+            type="button"
+            onClick={() => void save_routing()}
+            disabled={busy || !routing_dirty}
+            class="shrink-0 rounded-lg bg-accent px-4 py-1.5 text-[13px] font-semibold text-[#06222e] transition-colors hover:bg-accent-soft disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Save
+          </button>
         </div>
       </section>
 
