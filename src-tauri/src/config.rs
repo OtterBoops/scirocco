@@ -44,6 +44,10 @@ pub struct Persisted {
     pub wg_port: u16,
     #[serde(default = "default_true")]
     pub auto_failover: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub allow_lan: bool,
 }
 
 impl Default for Persisted {
@@ -58,6 +62,8 @@ impl Default for Persisted {
             auto_connect: false,
             wg_port: DEFAULT_WG_PORT,
             auto_failover: true,
+            kill_switch: false,
+            allow_lan: true,
         }
     }
 }
@@ -132,6 +138,28 @@ pub fn auto_failover(app: &AppHandle) -> bool {
 pub fn save_auto_failover(app: &AppHandle, enabled: bool) -> Result<bool, String> {
     update_settings(app, |current| {
         current.auto_failover = enabled;
+    })?;
+    Ok(enabled)
+}
+
+pub fn kill_switch(app: &AppHandle) -> bool {
+    load(app).kill_switch
+}
+
+pub fn save_kill_switch(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    update_settings(app, |current| {
+        current.kill_switch = enabled;
+    })?;
+    Ok(enabled)
+}
+
+pub fn allow_lan(app: &AppHandle) -> bool {
+    load(app).allow_lan
+}
+
+pub fn save_allow_lan(app: &AppHandle, enabled: bool) -> Result<bool, String> {
+    update_settings(app, |current| {
+        current.allow_lan = enabled;
     })?;
     Ok(enabled)
 }
@@ -802,11 +830,17 @@ mod tests {
         let defaults: Persisted = serde_json::from_str(r#"{"template_path":null}"#).expect("parse");
         assert_eq!(defaults.wg_port, DEFAULT_WG_PORT);
         assert!(defaults.auto_failover);
+        assert!(!defaults.kill_switch);
+        assert!(defaults.allow_lan);
 
-        let custom: Persisted =
-            serde_json::from_str(r#"{"wg_port":2018,"auto_failover":false}"#).expect("parse");
+        let custom: Persisted = serde_json::from_str(
+            r#"{"wg_port":2018,"auto_failover":false,"kill_switch":true,"allow_lan":false}"#,
+        )
+        .expect("parse");
         assert_eq!(custom.wg_port, 2018);
         assert!(!custom.auto_failover);
+        assert!(custom.kill_switch);
+        assert!(!custom.allow_lan);
     }
 
     fn pin(id: &str, label: &str, region: &str, endpoint: &str) -> Preset {

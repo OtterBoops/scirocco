@@ -93,6 +93,8 @@ const SettingsView = (props: StatusPanelProps) => {
     on_launch_prefs,
     on_wg_port,
     on_auto_failover,
+    on_kill_switch,
+    on_allow_lan,
     on_check_updates,
     update_info,
     checking_update,
@@ -145,6 +147,18 @@ const SettingsView = (props: StatusPanelProps) => {
             hint="Warm-swap to another server in the same country if handshake stalls or load spikes"
             checked={settings?.auto_failover ?? true}
             on_change={on_auto_failover}
+          />
+          <Toggle
+            label="Kill switch"
+            hint="Block outbound traffic outside the tunnel if the VPN drops unexpectedly"
+            checked={settings?.kill_switch ?? false}
+            on_change={on_kill_switch}
+          />
+          <Toggle
+            label="Allow LAN traffic"
+            hint="Permit local network devices and DHCP while the kill switch is active"
+            checked={settings?.allow_lan ?? true}
+            on_change={on_allow_lan}
           />
         </div>
       </section>
@@ -306,7 +320,19 @@ const SettingsView = (props: StatusPanelProps) => {
 }
 
 export const StatusPanel = (props: StatusPanelProps) => {
-  const { tab, snapshot, target, env, settings, country, samples, busy, on_connect, on_disconnect } = props
+  const {
+    tab,
+    snapshot,
+    target,
+    env,
+    settings,
+    country,
+    samples,
+    busy,
+    on_connect,
+    on_disconnect,
+    on_unlock_network,
+  } = props
   const [now, set_now] = useState(() => Date.now())
   const [started_at, set_started_at] = useState<number | null>(null)
   const [window_minutes, set_window_minutes] = useState(5)
@@ -366,9 +392,30 @@ export const StatusPanel = (props: StatusPanelProps) => {
   const has_wireguard = env !== null && (env.wireguard_exe !== null || env.wg_exe !== null)
   const needs_service = has_wireguard && !env.service_running && !env.elevated
   const missing_wireguard = env !== null && !has_wireguard
+  const network_locked =
+    snapshot.kill_switch_active && snapshot.state !== 'connected' && snapshot.state !== 'connecting'
 
   return (
     <div class="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4 [scrollbar-width:thin] [scrollbar-color:var(--color-line)_transparent]">
+      {network_locked && (
+        <div class="flex items-center justify-between gap-3 rounded-xl border border-bad/35 bg-bad/10 px-4 py-2.5">
+          <div class="min-w-0">
+            <div class="text-[12px] font-semibold text-bad">Network locked</div>
+            <div class="text-[11px] text-bad/80">
+              The kill switch is blocking outbound traffic while the tunnel is disconnected.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={on_unlock_network}
+            disabled={busy}
+            class="shrink-0 rounded-lg border border-bad/40 bg-bad/15 px-3 py-1.5 text-[11px] font-semibold text-bad transition-colors hover:bg-bad/25 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Unlock network
+          </button>
+        </div>
+      )}
+
       {missing_wireguard && (
         <div class="rounded-xl border border-bad/30 bg-bad/10 px-3.5 py-2 text-[11px] text-bad">
           WireGuard is not installed. Install it, or drop wireguard.exe next to the app.

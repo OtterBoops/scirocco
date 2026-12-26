@@ -37,6 +37,8 @@ export interface Settings {
   autostart: boolean
   wg_port: number
   auto_failover: boolean
+  kill_switch: boolean
+  allow_lan: boolean
   has_private_key: boolean
   has_preshared_key: boolean
   address: string
@@ -77,6 +79,7 @@ export interface TunnelSnapshot {
   rx_bytes: number | null
   tx_bytes: number | null
   error: string | null
+  kill_switch_active: boolean
 }
 
 export interface Selection {
@@ -129,6 +132,9 @@ export interface StatusPanelProps {
   on_launch_prefs: (start_minimized: boolean, auto_connect: boolean) => void
   on_wg_port: (port: number) => void
   on_auto_failover: (enabled: boolean) => void
+  on_kill_switch: (enabled: boolean) => void
+  on_allow_lan: (enabled: boolean) => void
+  on_unlock_network: () => void
   on_check_updates: () => void
   update_info: UpdateInfo | null
   checking_update: boolean

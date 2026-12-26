@@ -107,6 +107,8 @@ pub struct Settings {
     pub autostart: bool,
     pub wg_port: u16,
     pub auto_failover: bool,
+    pub kill_switch: bool,
+    pub allow_lan: bool,
     pub has_private_key: bool,
     pub has_preshared_key: bool,
     pub address: String,
@@ -133,6 +135,7 @@ pub struct TunnelSnapshot {
     pub rx_bytes: Option<u64>,
     pub tx_bytes: Option<u64>,
     pub error: Option<String>,
+    pub kill_switch_active: bool,
 }
 
 pub fn presets() -> Vec<Preset> {

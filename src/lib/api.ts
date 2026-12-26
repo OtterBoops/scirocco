@@ -24,6 +24,10 @@ export const setLaunchPrefs = (start_minimized: boolean, auto_connect: boolean) 
 export const setWgPort = (port: number) => invoke<Settings>('set_wg_port', { port })
 export const setAutoFailover = (enabled: boolean) =>
   invoke<Settings>('set_auto_failover', { enabled })
+export const setKillSwitch = (enabled: boolean) =>
+  invoke<Settings>('set_kill_switch', { enabled })
+export const setAllowLan = (enabled: boolean) => invoke<Settings>('set_allow_lan', { enabled })
+export const unlockNetwork = () => invoke<TunnelSnapshot>('unlock_network')
 export const checkUpdates = () => invoke<UpdateInfo>('check_updates')
 export const controlService = (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') =>
   invoke<EnvInfo>('control_service', { action })

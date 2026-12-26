@@ -48,6 +48,9 @@
 !macro NSIS_HOOK_PREUNINSTALL
   nsExec::ExecToLog 'sc.exe stop SciroccoService'
   Pop $0
+  Sleep 500
+  nsExec::ExecToLog 'taskkill /F /IM scirocco-service.exe'
+  Pop $0
   nsExec::ExecToLog 'sc.exe delete SciroccoService'
   Pop $0
   Delete "$LOCALAPPDATA\Scirocco\bin\scirocco.exe"
