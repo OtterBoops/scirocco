@@ -307,7 +307,8 @@ async fn connect_inner(
         }
     };
 
-    let fingerprint = config::fingerprint(&profile);
+    let routing = config::routing_config(&app);
+    let fingerprint = config::fingerprint(&profile, &routing);
     let peer_key = Some(
         profile
             .public_key
@@ -334,7 +335,7 @@ async fn connect_inner(
     }
     emit(&app, &state.snapshot());
 
-    let conf = match config::write_runtime(&app, &profile, &endpoint) {
+    let conf = match config::write_runtime(&app, &profile, &endpoint, &routing) {
         Ok(path) => path,
         Err(err) => return fail(&app, err),
     };
@@ -601,6 +602,7 @@ async fn fetch_servers(app: AppHandle) -> Result<Vec<Server>, String> {
 #[tauri::command]
 fn get_settings(app: AppHandle) -> Settings {
     let profile = config::profile(&app);
+    let routing = config::routing_config(&app);
     Settings {
         has_private_key: profile.as_ref().map(|p| p.has_private_key()).unwrap_or(false),
         has_preshared_key: profile.as_ref().map(|p| p.has_preshared_key()).unwrap_or(false),
@@ -616,8 +618,11 @@ fn get_settings(app: AppHandle) -> Settings {
         wg_port: config::wg_port(&app),
         auto_failover: config::auto_failover(&app),
         kill_switch: config::kill_switch(&app),
-        allow_lan: config::allow_lan(&app),
+        allow_lan: routing.allow_lan,
         notify_on_failover: config::notify_on_failover(&app),
+        excluded_cidrs: routing.excluded_cidrs,
+        dns_override: routing.dns_override,
+        mtu_override: routing.mtu_override,
     }
 }
 
@@ -708,6 +713,55 @@ async fn set_allow_lan(app: AppHandle, enabled: bool) -> Result<Settings, String
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
         res?;
+    }
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
+async fn set_routing_config(
+    app: AppHandle,
+    allow_lan: bool,
+    excluded_cidrs: Vec<String>,
+    dns_override: Option<String>,
+    mtu_override: Option<u32>,
+) -> Result<Settings, String> {
+    let previous = config::routing_config(&app);
+    let saved = config::save_routing_config(
+        &app,
+        config::RoutingConfig {
+            allow_lan,
+            excluded_cidrs,
+            dns_override,
+            mtu_override,
+        },
+    )?;
+    if saved != previous {
+        let (active, ks_active, ks_endpoint) = {
+            let state = app.state::<ClientState>();
+            let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            let active = if rt.state == "connected" {
+                match (rt.endpoint.clone(), rt.server_label.clone()) {
+                    (Some(endpoint), Some(label)) => {
+                        Some((endpoint, label, rt.location.clone().unwrap_or_default()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (active, rt.kill_switch_active, rt.endpoint.clone())
+        };
+        if let Some((endpoint, label, region)) = active {
+            let _ = connect_inner(app.clone(), endpoint, label, region).await;
+        } else if ks_active && saved.allow_lan != previous.allow_lan {
+            let next_lan = saved.allow_lan;
+            let res = tauri::async_runtime::spawn_blocking(move || {
+                set_kill_switch_via(true, ks_endpoint, next_lan)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
+            res?;
+        }
     }
     Ok(get_settings(app))
 }
@@ -1190,6 +1244,7 @@ pub fn run() {
             set_auto_failover,
             set_kill_switch,
             set_allow_lan,
+            set_routing_config,
             unlock_network,
             set_notify_on_failover,
             get_events,

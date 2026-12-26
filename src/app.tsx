@@ -410,12 +410,20 @@ export const App = () => {
     }
   }
 
-  const toggle_allow_lan = async (enabled: boolean) => {
+  const apply_routing_config = async (
+    allow_lan: boolean,
+    excluded_cidrs: string[],
+    dns_override: string | null,
+    mtu_override: number | null,
+  ): Promise<string | null> => {
     set_busy(true)
     try {
-      set_settings(await api.setAllowLan(enabled))
+      set_settings(
+        await api.setRoutingConfig(allow_lan, excluded_cidrs, dns_override, mtu_override),
+      )
+      return null
     } catch (e) {
-      set_error(String(e))
+      return String(e)
     } finally {
       set_busy(false)
     }
@@ -439,7 +447,6 @@ export const App = () => {
       set_error(String(e))
     }
   }
-
   const service_control = async (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => {
     set_busy(true)
     try {
@@ -585,9 +592,9 @@ export const App = () => {
             on_wg_port={(port) => void apply_wg_port(port)}
             on_auto_failover={(enabled) => void toggle_auto_failover(enabled)}
             on_kill_switch={(enabled) => void toggle_kill_switch(enabled)}
-            on_allow_lan={(enabled) => void toggle_allow_lan(enabled)}
             on_unlock_network={() => void unlock_network()}
             on_notify_on_failover={(enabled) => void toggle_notify_on_failover(enabled)}
+            on_routing={apply_routing_config}
             on_check_updates={() => void check_updates()}
             update_info={update_info}
             checking_update={checking_update}

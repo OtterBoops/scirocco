@@ -40,6 +40,9 @@ export interface Settings {
   kill_switch: boolean
   allow_lan: boolean
   notify_on_failover: boolean
+  excluded_cidrs: string[]
+  dns_override: string | null
+  mtu_override: number | null
   has_private_key: boolean
   has_preshared_key: boolean
   address: string
@@ -143,9 +146,14 @@ export interface StatusPanelProps {
   on_wg_port: (port: number) => void
   on_auto_failover: (enabled: boolean) => void
   on_kill_switch: (enabled: boolean) => void
-  on_allow_lan: (enabled: boolean) => void
   on_unlock_network: () => void
   on_notify_on_failover: (enabled: boolean) => void
+  on_routing: (
+    allow_lan: boolean,
+    excluded_cidrs: string[],
+    dns_override: string | null,
+    mtu_override: number | null,
+  ) => Promise<string | null>
   on_check_updates: () => void
   update_info: UpdateInfo | null
   checking_update: boolean
