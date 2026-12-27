@@ -13,9 +13,6 @@ on:
         required: false
         type: string
 
-env:
-  TAG: ${{ inputs.tag || github.ref_name }}
-
 defaults:
   run:
     shell: bash
@@ -26,6 +23,8 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Create or update draft release
         env:
@@ -43,6 +42,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     strategy:
       fail-fast: false
       matrix:
@@ -129,6 +130,8 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
       - name: Flip draft to published
         env:
