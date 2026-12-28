@@ -6,6 +6,8 @@ Desktop client for AirVPN's WireGuard endpoints (Windows and Linux). Tauri v2 (R
 
 - Pulls the live server list from `https://airvpn.org/api/status/` (country, city, load, health, entry IPv4) and probes server latency over ICMP.
 - Talks to a small privileged helper service (`SciroccoService` over a Windows named pipe, or `scirocco.service` over a Linux Unix socket), so connecting and disconnecting never raises a UAC/polkit prompt.
+- Includes a privileged kill switch (Windows Filtering Platform on Windows, `nftables` on Linux) with optional LAN bypass, plus split-tunnel CIDR exclusions and DNS/MTU overrides.
+- Runs an auto-failover watchdog for missed/stale handshakes and overloaded servers, with a tunnel activity log and desktop failover notifications.
 - Stores your WireGuard credentials (`WgProfile`: private key, optional preshared key, assigned address, optional DNS/MTU/keepalive/peer key) in `settings.json` inside the app config directory, either by importing an AirVPN `.conf` or pasting keys in Settings. Renders the active runtime config to the app local data directory before bringing up the tunnel.
 - Swaps regions without dropping the adapter: when the tunnel is already up and the profile fingerprint has not changed, it moves the peer endpoint in place with `wg set` instead of tearing the tunnel down.
 - Drives WireGuardNT on Windows (`wireguard.exe /installtunnelservice` and `/uninstalltunnelservice`) or `wg-quick` on Linux, reads handshake and traffic counters from `wg show <name> dump`, and looks up the public IP via `api.ipify.org` with fallbacks to `icanhazip.com` and `ifconfig.me/ip`.
@@ -29,8 +31,8 @@ Scirocco (unprivileged)  --JSON over \\.\pipe\scirocco-service (Win) / /run/scir
                                                                                                                |-- wg set <tunnel> peer <key> endpoint
 ```
 
-- On Windows, the pipe DACL grants `Authenticated Users` generic read/write (and on Linux the socket is `0666`), so any local process in the interactive session can drive the service. That is the same trade-off Eddie makes with `Eddie-Service-Elevated`: it buys zero-prompt connects for normal desktop use.
-- Requests are one JSON object per line: `{"op":"ping"}`, `{"op":"install","conf":"..."}`, `{"op":"uninstall","name":"scirocco"}`, `{"op":"show","name":"scirocco"}`, `{"op":"set_endpoint","name":"scirocco","pubkey":"...","endpoint":"1.2.3.4:1637"}`. Replies are `{"ok":true}` or `{"ok":false,"error":"..."}`, with `stats` on `show`.
+- On Windows, the pipe DACL grants `Authenticated Users` generic read/write. On Linux, `/run/scirocco/service.sock` is `0600`, chowned to the installing user (`PKEXEC_UID` / `SUDO_UID` saved in `/etc/scirocco/allowed-uid`), and checked with `SO_PEERCRED` on every connection. `wireguard::validate_conf_text` rejects `PreUp`/`PostUp`/`PreDown`/`PostDown`/`SaveConfig`, unknown keys/sections, and control characters before staging `/etc/wireguard/scirocco.conf` atomically at `0600`.
+- Requests are one JSON object per line: `{"op":"ping"}`, `{"op":"install","conf":"..."}`, `{"op":"uninstall","name":"scirocco"}`, `{"op":"show","name":"scirocco"}`, `{"op":"set_endpoint","name":"scirocco","pubkey":"...","endpoint":"1.2.3.4:1637"}`, `{"op":"set_kill_switch","enabled":true,"allow_endpoint":"...","allow_lan":false}`, `{"op":"kill_switch_status"}`. Replies are `{"ok":true}` or `{"ok":false,"error":"..."}`, with `stats` on `show` and `kill_switch_active` on `kill_switch_status`.
 - If the service isn't running and the app is already elevated, it shells out to WireGuard directly. Otherwise, the connect path returns an actionable error and Settings offers one-click service installation.
 - `scirocco-service --console` (Windows) serves in the foreground, `--ping` checks whether the service answers, and `--install` / `--uninstall` / `--start` / `--stop` / `--restart` manage the service registration.
 
@@ -77,6 +79,9 @@ src-tauri/src/
   config.rs                WgProfile parsing/validation/rendering, fingerprinting, atomic settings persistence
   wireguard.rs             tool resolution, WireGuard process control, dump parsing
   service.rs               JSON line protocol, Windows named pipe / SCM and Linux Unix socket / systemd
+  killswitch.rs            WFP (Windows) and nftables (Linux) kill switch rules
+  watchdog.rs              auto-failover watchdog for missed/stale handshakes and high load
+  notify.rs                desktop failover notifications
   tray.rs                  tray icon and menu
   bin/scirocco-service.rs  privileged helper service entry point
   bin/scirocco-cli.rs      CLI sidecar (status, connect, disconnect, servers, service, upgrade)
