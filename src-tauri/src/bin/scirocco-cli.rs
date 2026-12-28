@@ -431,6 +431,12 @@ fn connect_cmd(rest: &[String]) -> i32 {
         }
     };
 
+    let routing = config::routing_config_default();
+    let fingerprint = config::fingerprint(&profile, &routing);
+    let conf_path = config::default_runtime_conf_path();
+    let same_template =
+        config::read_runtime_fingerprint(&conf_path).as_deref() == Some(fingerprint.as_str());
+
     let conf = match config::write_runtime_default(&profile, &target.endpoint) {
         Ok(path) => path,
         Err(err) => {
@@ -442,7 +448,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
     let _ = config::save_last_target_default(Some(target.clone()));
 
     let alive = tunnel_is_up();
-    if alive {
+    if alive && same_template {
         let pubkey = profile.public_key.as_deref().unwrap_or(AIRVPN_PUBLIC_KEY);
         let swapped = service::call(&Request::SetEndpoint {
             name: config::TUNNEL_NAME.to_string(),
@@ -455,7 +461,9 @@ fn connect_cmd(rest: &[String]) -> i32 {
             println!("connected {} ({})", target.label, target.endpoint);
             return 0;
         }
+    }
 
+    if alive {
         if let Err(err) = service::call(&Request::Uninstall {
             name: config::TUNNEL_NAME.to_string(),
         })
@@ -489,6 +497,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
         return 1;
     }
 
+    let _ = config::write_runtime_fingerprint(&conf, &fingerprint);
     println!("connected {} ({})", target.label, target.endpoint);
     0
 }
@@ -508,24 +517,51 @@ fn disconnect_cmd(rest: &[String]) -> i32 {
     }
 
     if !tunnel_is_up() {
+        let ks_active = service::call(&Request::KillSwitchStatus)
+            .and_then(|resp| resp.into_result())
+            .ok()
+            .and_then(|resp| resp.kill_switch_active)
+            .unwrap_or(false);
+        if ks_active {
+            if let Err(err) = service::call(&Request::SetKillSwitch {
+                enabled: false,
+                allow_endpoint: None,
+                allow_lan: false,
+            })
+            .and_then(|resp| resp.into_result())
+            {
+                eprintln!("could not clear kill switch: {err}");
+                return 1;
+            }
+            println!("disconnected (kill switch cleared)");
+            return 0;
+        }
         println!("already disconnected");
         return 0;
     }
 
-    match service::call(&Request::Uninstall {
+    if let Err(err) = service::call(&Request::Uninstall {
         name: config::TUNNEL_NAME.to_string(),
     })
     .and_then(|resp| resp.into_result())
     {
-        Ok(_) => {
-            println!("disconnected");
-            0
-        }
-        Err(err) => {
-            eprintln!("disconnect failed: {err}");
-            1
-        }
+        eprintln!("disconnect failed: {err}");
+        return 1;
     }
+
+    if let Err(err) = service::call(&Request::SetKillSwitch {
+        enabled: false,
+        allow_endpoint: None,
+        allow_lan: false,
+    })
+    .and_then(|resp| resp.into_result())
+    {
+        eprintln!("tunnel removed, but failed to clear kill switch: {err}");
+        return 1;
+    }
+
+    println!("disconnected");
+    0
 }
 
 fn find_service_exe() -> Option<PathBuf> {

@@ -5,7 +5,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::model::Server;
 use crate::wireguard::{self, PeerStats};
-use crate::{airvpn, config, connect_inner, tools, tunnel_stats, ClientState};
+use crate::{airvpn, config, connect_inner_locked, tools, tunnel_stats, ClientState};
 
 pub const TICK_INTERVAL: Duration = Duration::from_secs(15);
 pub const GRACE_PERIOD: Duration = Duration::from_secs(30);
@@ -272,16 +272,13 @@ pub fn spawn(app: AppHandle) {
             };
 
             let state = app.state::<ClientState>();
-            let lock_attempt = state.transition.try_lock();
-            if lock_attempt.is_err() {
+            let Ok(_transition) = state.transition.try_lock() else {
                 continue;
-            }
+            };
             let still_same = {
                 let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 rt.generation == gen_before && rt.state == "connected"
             };
-            drop(lock_attempt);
-
             if !still_same {
                 continue;
             }
@@ -309,7 +306,7 @@ pub fn spawn(app: AppHandle) {
                 format!("Switched to {label} ({reason_text})"),
             );
 
-            let _ = connect_inner(app.clone(), next_endpoint, label, region).await;
+            let _ = connect_inner_locked(&app, next_endpoint, label, region).await;
         }
     });
 }

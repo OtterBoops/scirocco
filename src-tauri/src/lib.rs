@@ -289,25 +289,35 @@ async fn connect_inner(
 ) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
     let _transition = state.transition.lock().await;
+    connect_inner_locked(&app, endpoint, label, region).await
+}
+
+pub(crate) async fn connect_inner_locked(
+    app: &AppHandle,
+    endpoint: String,
+    label: String,
+    region: String,
+) -> TunnelSnapshot {
+    let state = app.state::<ClientState>();
     let generation = state.next_generation();
 
-    let endpoint = match config::with_port(&endpoint, config::wg_port(&app)) {
+    let endpoint = match config::with_port(&endpoint, config::wg_port(app)) {
         Ok(value) => value,
-        Err(err) => return fail(&app, err),
+        Err(err) => return fail(app, err),
     };
 
-    let profile = match config::profile(&app) {
+    let profile = match config::profile(app) {
         Some(profile) if profile.ready() => profile,
         _ => {
             return fail(
-                &app,
+                app,
                 "No AirVPN credentials yet. Open Settings and import a .conf or paste your keys."
                     .into(),
             )
         }
     };
 
-    let routing = config::routing_config(&app);
+    let routing = config::routing_config(app);
     let fingerprint = config::fingerprint(&profile, &routing);
     let peer_key = Some(
         profile
@@ -331,13 +341,13 @@ async fn connect_inner(
         });
     });
     if let Some(target) = state.last_target() {
-        let _ = config::save_last_target(&app, Some(target));
+        let _ = config::save_last_target(app, Some(target));
     }
-    emit(&app, &state.snapshot());
+    emit(app, &state.snapshot());
 
-    let conf = match config::write_runtime(&app, &profile, &endpoint, &routing) {
+    let conf = match config::write_runtime(app, &profile, &endpoint, &routing) {
         Ok(path) => path,
-        Err(err) => return fail(&app, err),
+        Err(err) => return fail(app, err),
     };
 
     let probe_worker = app.clone();
@@ -347,8 +357,13 @@ async fn connect_inner(
     .await
     .unwrap_or(false);
 
-    let ks_enabled = config::kill_switch(&app);
-    let allow_lan = config::allow_lan(&app);
+    let ks_enabled = config::kill_switch(app);
+    let allow_lan = config::allow_lan(app);
+    let ks_was_active = {
+        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+        rt.kill_switch_active
+    };
+    let mut ks_armed_here = false;
 
     if alive && same_template {
         if let Some(pubkey) = peer_key {
@@ -360,8 +375,9 @@ async fn connect_inner(
                 .await
                 .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
                 if let Err(err) = ks_res {
-                    return fail(&app, err);
+                    return fail(app, err);
                 }
+                ks_armed_here = !ks_was_active;
                 state.update(|rt| rt.kill_switch_active = true);
             }
 
@@ -374,6 +390,7 @@ async fn connect_inner(
             .unwrap_or_else(|e| Err(format!("Tunnel worker failed: {e}")));
 
             if swapped.is_ok() {
+                let _ = config::write_runtime_fingerprint(&conf, &fingerprint);
                 state.update(|rt| {
                     rt.state = "connected".into();
                     rt.error = None;
@@ -381,12 +398,12 @@ async fn connect_inner(
                     rt.connected_at = Some(Instant::now());
                 });
                 record_event(
-                    &app,
+                    app,
                     "connect",
                     format!("Switched to {label} ({region}) via {endpoint}"),
                 );
                 let snapshot = state.snapshot();
-                emit(&app, &snapshot);
+                emit(app, &snapshot);
                 spawn_ip_lookup(app.clone(), generation, 500);
                 return snapshot;
             }
@@ -401,24 +418,35 @@ async fn connect_inner(
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
         if let Err(err) = ks_res {
-            return fail(&app, err);
+            return fail(app, err);
         }
+        ks_armed_here = ks_armed_here || !ks_was_active;
         state.update(|rt| rt.kill_switch_active = true);
     }
 
     let worker = app.clone();
+    let conf_for_install = conf.clone();
     let installed = tauri::async_runtime::spawn_blocking(move || {
         let tools = tools(&worker);
         if tunnel_stats(&tools, config::TUNNEL_NAME).is_ok() {
             uninstall_tunnel(&tools, config::TUNNEL_NAME)?;
         }
-        install_tunnel(&tools, &conf)
+        install_tunnel(&tools, &conf_for_install)
     })
     .await
     .unwrap_or_else(|e| Err(format!("Tunnel worker failed: {e}")));
 
     if let Err(err) = installed {
-        return fail(&app, err);
+        if ks_armed_here {
+            let active = tauri::async_runtime::spawn_blocking(|| {
+                let _ = set_kill_switch_via(false, None, false);
+                kill_switch_active_via()
+            })
+            .await
+            .unwrap_or(false);
+            state.update(|rt| rt.kill_switch_active = active);
+        }
+        return fail(app, err);
     }
 
     let mut up = false;
@@ -436,8 +464,17 @@ async fn connect_inner(
     }
 
     if !up {
+        if ks_armed_here {
+            let active = tauri::async_runtime::spawn_blocking(|| {
+                let _ = set_kill_switch_via(false, None, false);
+                kill_switch_active_via()
+            })
+            .await
+            .unwrap_or(false);
+            state.update(|rt| rt.kill_switch_active = active);
+        }
         return fail(
-            &app,
+            app,
             "The tunnel did not come up. Check the WireGuard service or the background service."
                 .into(),
         );
@@ -451,11 +488,12 @@ async fn connect_inner(
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
         if let Err(err) = ks_res {
-            return fail(&app, err);
+            return fail(app, err);
         }
         state.update(|rt| rt.kill_switch_active = true);
     }
 
+    let _ = config::write_runtime_fingerprint(&conf, &fingerprint);
     state.update(|rt| {
         rt.state = "connected".into();
         rt.error = None;
@@ -463,12 +501,12 @@ async fn connect_inner(
         rt.connected_at = Some(Instant::now());
     });
     record_event(
-        &app,
+        app,
         "connect",
         format!("Connected to {label} ({region}) via {endpoint}"),
     );
     let snapshot = state.snapshot();
-    emit(&app, &snapshot);
+    emit(app, &snapshot);
     spawn_ip_lookup(app.clone(), generation, 0);
 
     snapshot
@@ -689,7 +727,10 @@ async fn set_kill_switch(app: AppHandle, enabled: bool) -> Result<Settings, Stri
         let res = tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false))
             .await
             .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
-        res?;
+        if let Err(err) = res {
+            let _ = config::save_kill_switch(&app, true);
+            return Err(err);
+        }
         let state = app.state::<ClientState>();
         state.update(|rt| rt.kill_switch_active = false);
         emit(&app, &state.snapshot());
@@ -700,6 +741,7 @@ async fn set_kill_switch(app: AppHandle, enabled: bool) -> Result<Settings, Stri
 
 #[tauri::command]
 async fn set_allow_lan(app: AppHandle, enabled: bool) -> Result<Settings, String> {
+    let previous = config::allow_lan(&app);
     config::save_allow_lan(&app, enabled)?;
     let (ks_active, endpoint) = {
         let state = app.state::<ClientState>();
@@ -712,7 +754,10 @@ async fn set_allow_lan(app: AppHandle, enabled: bool) -> Result<Settings, String
         })
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
-        res?;
+        if let Err(err) = res {
+            let _ = config::save_allow_lan(&app, previous);
+            return Err(err);
+        }
     }
     Ok(get_settings(app))
 }
@@ -760,7 +805,10 @@ async fn set_routing_config(
             })
             .await
             .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
-            res?;
+            if let Err(err) = res {
+                let _ = config::save_routing_config(&app, previous);
+                return Err(err);
+            }
         }
     }
     Ok(get_settings(app))

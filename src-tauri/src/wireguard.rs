@@ -122,17 +122,106 @@ fn run(exe: &Path, args: &[&str]) -> Result<String, String> {
     })
 }
 
+pub fn validate_conf_text(text: &str) -> Result<(), String> {
+    let mut section = String::new();
+    let mut has_private_key = false;
+    let mut has_address = false;
+    let mut has_public_key = false;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.chars().any(char::is_control) {
+            return Err("WireGuard config contains invalid control characters".into());
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let next = line.to_ascii_lowercase();
+            match next.as_str() {
+                "[interface]" | "[peer]" => section = next,
+                _ => {
+                    return Err(format!("Unsupported WireGuard config section: {line}"));
+                }
+            }
+            continue;
+        }
+
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("Malformed WireGuard config line: {line}"));
+        };
+        let key_lc = key.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("Empty value for WireGuard config key: {}", key.trim()));
+        }
+
+        match (section.as_str(), key_lc.as_str()) {
+            ("[interface]", "privatekey") => has_private_key = true,
+            ("[interface]", "address") => has_address = true,
+            ("[interface]", "dns" | "mtu" | "listenport" | "fwmark" | "table") => {}
+            ("[peer]", "publickey") => has_public_key = true,
+            ("[peer]", "presharedkey" | "endpoint" | "allowedips" | "persistentkeepalive") => {}
+            _ => {
+                return Err(format!(
+                    "Disallowed WireGuard config key '{}' in section '{}'",
+                    key.trim(),
+                    section
+                ));
+            }
+        }
+    }
+
+    if !has_private_key || !has_address || !has_public_key {
+        return Err(
+            "WireGuard config must include PrivateKey, Address, and PublicKey".into(),
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn stage_conf(conf: &Path, target: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    let body = std::fs::read_to_string(conf)
+        .map_err(|e| format!("Could not read runtime config {}: {e}", conf.display()))?;
+    validate_conf_text(&body)?;
+
+    let parent = target.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "scirocco.conf".into());
+    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not stage the runtime config: {err}"));
     }
-    std::fs::copy(conf, target).map_err(|e| format!("Could not stage the runtime config: {e}"))?;
-    std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("Could not restrict {}: {e}", target.display()))
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not replace {}: {err}", target.display()));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -407,6 +496,32 @@ mod tests {
         assert!(handshake_age(&recent).unwrap() < 5);
     }
 
+    #[test]
+    fn validate_conf_text_accepts_safe_conf_and_rejects_hooks() {
+        let valid = "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = priv\nMTU = 1320\nDNS = 10.128.0.1\n\n[Peer]\nPublicKey = pub\nPresharedKey = psk\nEndpoint = 1.2.3.4:1637\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 15\n";
+        assert!(validate_conf_text(valid).is_ok());
+
+        for bad_key in [
+            "PostUp = cp /bin/sh /tmp/rootsh",
+            "PreUp = id",
+            "PostDown = rm -rf /",
+            "PreDown = whoami",
+            "SaveConfig = true",
+            "UnknownKey = value",
+        ] {
+            let crafted = format!(
+                "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = priv\n{bad_key}\n\n[Peer]\nPublicKey = pub\n"
+            );
+            assert!(validate_conf_text(&crafted).is_err(), "should reject {bad_key}");
+        }
+
+        let missing_peer = "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = priv\n";
+        assert!(validate_conf_text(missing_peer).is_err());
+
+        let bad_section = "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = priv\n\n[Evil]\nFoo = bar\n";
+        assert!(validate_conf_text(bad_section).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn stages_the_conf_owner_only() {
@@ -415,7 +530,7 @@ mod tests {
         let temp = TempDir::new("stage-conf");
         let source = temp.0.join("source.conf");
         let target = temp.0.join("etc").join("wireguard").join("scirocco.conf");
-        let body = "[Interface]\nPrivateKey = secret\n";
+        let body = "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = secret\n\n[Peer]\nPublicKey = pub\n";
         std::fs::write(&source, body).expect("write source");
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))
             .expect("loosen source");

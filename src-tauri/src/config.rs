@@ -389,10 +389,9 @@ fn load_from_unlocked(path: &Path) -> Persisted {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Persisted::default(),
         Err(err) => {
             eprintln!(
-                "settings at {} could not be read ({err}); preserving the file",
+                "settings at {} could not be read ({err}); leaving file in place",
                 path.display()
             );
-            preserve_corrupt(path);
             return Persisted::default();
         }
     };
@@ -407,6 +406,25 @@ fn load_from_unlocked(path: &Path) -> Persisted {
             Persisted::default()
         }
     }
+}
+
+fn try_load_from_unlocked(path: &Path) -> Result<Persisted, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Persisted::default()),
+        Err(err) => {
+            return Err(format!(
+                "Refusing to overwrite unreadable settings at {}: {err}",
+                path.display()
+            ));
+        }
+    };
+    serde_json::from_str::<Persisted>(&raw).map_err(|err| {
+        format!(
+            "Refusing to overwrite corrupt settings at {}: {err}",
+            path.display()
+        )
+    })
 }
 
 fn corrupt_backup_path(path: &Path) -> PathBuf {
@@ -493,7 +511,7 @@ fn update_settings(app: &AppHandle, f: impl FnOnce(&mut Persisted)) -> Result<()
 
 fn update_settings_at(path: &Path, f: impl FnOnce(&mut Persisted)) -> Result<(), String> {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut current = load_from_unlocked(path);
+    let mut current = try_load_from_unlocked(path)?;
     f(&mut current);
     save_to_unlocked(path, &current)
 }
@@ -1047,6 +1065,22 @@ pub fn write_runtime(
 pub fn write_runtime_default(profile: &WgProfile, endpoint: &str) -> Result<PathBuf, String> {
     let routing = routing_config_default();
     write_runtime_to(&default_runtime_conf_path(), profile, endpoint, &routing)
+}
+
+pub fn runtime_fingerprint_path(conf_path: &Path) -> PathBuf {
+    conf_path.with_extension("fingerprint")
+}
+
+pub fn read_runtime_fingerprint(conf_path: &Path) -> Option<String> {
+    let value = std::fs::read_to_string(runtime_fingerprint_path(conf_path)).ok()?;
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub fn write_runtime_fingerprint(conf_path: &Path, fingerprint: &str) -> Result<(), String> {
+    let path = runtime_fingerprint_path(conf_path);
+    write_private(&path, fingerprint)
+        .map_err(|e| format!("Could not write runtime fingerprint: {e}"))
 }
 
 pub fn write_runtime_to(
@@ -1797,5 +1831,31 @@ mod tests {
         let body = std::fs::read_to_string(&runtime_path).expect("read runtime");
         assert!(body.contains("Endpoint = 198.54.129.54:443"));
         assert!(body.contains("PrivateKey = test-private"));
+
+        let fp = fingerprint(&loaded, &RoutingConfig::default());
+        write_runtime_fingerprint(&runtime_path, &fp).expect("write fingerprint");
+        assert_eq!(
+            read_runtime_fingerprint(&runtime_path).as_deref(),
+            Some(fp.as_str())
+        );
+    }
+
+    #[test]
+    fn update_settings_at_refuses_to_wipe_corrupt_settings() {
+        let temp = TempDir::new("corrupt-update");
+        let settings_path = temp.0.join("settings.json");
+        let corrupt = "{not valid json";
+        std::fs::write(&settings_path, corrupt).expect("write corrupt");
+
+        let err = update_settings_at(&settings_path, |current| {
+            current.zoom = Some(1.1);
+        })
+        .expect_err("must refuse to overwrite corrupt settings");
+        assert!(err.contains("corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).expect("read back"),
+            corrupt
+        );
+        assert!(!corrupt_backup_path(&settings_path).with_file_name("settings.json.corrupt-backup").exists());
     }
 }

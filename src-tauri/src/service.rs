@@ -101,6 +101,11 @@ pub fn dispatch(request: Request, tools: &Tools) -> Response {
             if conf.trim().is_empty() {
                 return Response::failed("install needs a config path");
             }
+            if let Ok(body) = std::fs::read_to_string(path) {
+                if let Err(e) = wireguard::validate_conf_text(&body) {
+                    return Response::failed(e);
+                }
+            }
             match wireguard::install(tools, path) {
                 Ok(()) => Response::done(),
                 Err(e) => Response::failed(e),
@@ -895,19 +900,99 @@ mod tests {
 #[cfg(target_os = "linux")]
 pub const SOCKET_PATH: &str = "/run/scirocco/service.sock";
 #[cfg(target_os = "linux")]
+pub const ALLOWED_UID_PATH: &str = "/etc/scirocco/allowed-uid";
+#[cfg(target_os = "linux")]
 pub const UNIT_NAME: &str = "scirocco.service";
 #[cfg(target_os = "linux")]
 pub const UNIT_PATH: &str = "/etc/systemd/system/scirocco.service";
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::ffi::CString;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Command;
 
-    use super::{Request, Response, SERVICE_DISPLAY, SOCKET_PATH, UNIT_NAME, UNIT_PATH};
+    use super::{
+        Request, Response, ALLOWED_UID_PATH, SERVICE_DISPLAY, SOCKET_PATH, UNIT_NAME, UNIT_PATH,
+    };
     use crate::wireguard::Tools;
+
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+
+    #[repr(C)]
+    struct UCred {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+
+    extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> i32;
+        fn chown(path: *const std::os::raw::c_char, owner: u32, group: u32) -> i32;
+    }
+
+    fn peer_uid(stream: &UnixStream) -> Option<u32> {
+        let mut cred = UCred {
+            pid: 0,
+            uid: u32::MAX,
+            gid: u32::MAX,
+        };
+        let mut len = std::mem::size_of::<UCred>() as u32;
+        let rc = unsafe {
+            getsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_PEERCRED,
+                (&mut cred as *mut UCred).cast(),
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(cred.uid)
+    }
+
+    fn load_allowed_uid() -> Option<u32> {
+        std::fs::read_to_string(ALLOWED_UID_PATH)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    }
+
+    fn record_allowed_uid_from_env() {
+        let uid = std::env::var("PKEXEC_UID")
+            .ok()
+            .or_else(|| std::env::var("SUDO_UID").ok())
+            .and_then(|v| v.trim().parse::<u32>().ok());
+        let Some(uid) = uid else { return };
+        let path = Path::new(ALLOWED_UID_PATH);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
+        }
+        if std::fs::write(path, format!("{uid}\n")).is_ok() {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    fn chown_socket(socket: &Path, uid: u32) {
+        if let Ok(c_path) = CString::new(socket.as_os_str().as_bytes()) {
+            unsafe {
+                chown(c_path.as_ptr(), uid, 0);
+            }
+        }
+    }
 
     pub fn call(request: &Request) -> Result<Response, String> {
         let payload = serde_json::to_string(request).map_err(|e| e.to_string())?;
@@ -937,6 +1022,7 @@ mod linux {
         let socket = Path::new(SOCKET_PATH);
         if let Some(parent) = socket.parent() {
             let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755));
         }
         let _ = std::fs::remove_file(socket);
 
@@ -947,14 +1033,22 @@ mod linux {
                 return;
             }
         };
-        let _ = std::fs::set_permissions(
-            socket,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o666),
-        );
+        let allowed_uid = load_allowed_uid();
+        if let Some(uid) = allowed_uid {
+            chown_socket(socket, uid);
+            let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+        } else {
+            let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+        }
 
         let tools = std::sync::Arc::new(tools);
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
+            match peer_uid(&stream) {
+                Some(0) => {}
+                Some(uid) if allowed_uid == Some(uid) => {}
+                _ => continue,
+            }
             let tools = std::sync::Arc::clone(&tools);
             std::thread::spawn(move || {
                 let mut writer = match stream.try_clone() {
@@ -1001,6 +1095,8 @@ mod linux {
     pub fn install_self() -> Result<(), String> {
         let exe = std::env::current_exe()
             .map_err(|e| format!("cannot locate the service binary: {e}"))?;
+
+        record_allowed_uid_from_env();
 
         let unit = format!(
             "[Unit]\nDescription={SERVICE_DISPLAY}\nAfter=network-online.target\nWants=network-online.target\n\n\

@@ -225,17 +225,19 @@ mod linux {
             .spawn()
             .map_err(|e| format!("Could not start nft (install nftables): {e}"))?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(ruleset.as_bytes())
-                .map_err(|e| format!("Could not send nftables ruleset: {e}"))?;
-        }
+        let write_err = child
+            .stdin
+            .take()
+            .and_then(|mut stdin| stdin.write_all(ruleset.as_bytes()).err());
 
         let output = child
             .wait_with_output()
             .map_err(|e| format!("Could not wait for nft: {e}"))?;
 
         if output.status.success() {
+            if let Some(e) = write_err {
+                return Err(format!("Could not send nftables ruleset: {e}"));
+            }
             return Ok(());
         }
 
