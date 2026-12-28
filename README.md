@@ -1,94 +1,116 @@
 # Scirocco
 
-Desktop client for AirVPN's WireGuard endpoints (Windows and Linux). Tauri v2 (Rust) shell, Preact + Tailwind v4 frontend.
+Fast, self-contained WireGuard desktop client and CLI for [AirVPN](https://airvpn.org) on Windows and Linux. Built with Tauri v2 (Rust), Preact, and Tailwind CSS v4.
 
-## What it does
+## Features
 
-- Pulls the live server list from `https://airvpn.org/api/status/` (country, city, load, health, entry IPv4) and probes server latency over ICMP.
-- Talks to a small privileged helper service (`SciroccoService` over a Windows named pipe, or `scirocco.service` over a Linux Unix socket), so connecting and disconnecting never raises a UAC/polkit prompt.
-- Includes a privileged kill switch (Windows Filtering Platform on Windows, `nftables` on Linux) with optional LAN bypass, plus split-tunnel CIDR exclusions and DNS/MTU overrides.
-- Runs an auto-failover watchdog for missed/stale handshakes and overloaded servers, with a tunnel activity log and desktop failover notifications.
-- Stores your WireGuard credentials (`WgProfile`: private key, optional preshared key, assigned address, optional DNS/MTU/keepalive/peer key) in `settings.json` inside the app config directory, either by importing an AirVPN `.conf` or pasting keys in Settings. Renders the active runtime config to the app local data directory before bringing up the tunnel.
-- Swaps regions without dropping the adapter: when the tunnel is already up and the profile fingerprint has not changed, it moves the peer endpoint in place with `wg set` instead of tearing the tunnel down.
-- Drives WireGuardNT on Windows (`wireguard.exe /installtunnelservice` and `/uninstalltunnelservice`) or `wg-quick` on Linux, reads handshake and traffic counters from `wg show <name> dump`, and looks up the public IP via `api.ipify.org` with fallbacks to `icanhazip.com` and `ifconfig.me/ip`.
-- Includes a `scirocco` CLI sidecar (`scirocco status`, `scirocco connect`, `scirocco disconnect`, `scirocco servers`, `scirocco service ...`, `scirocco upgrade`) installed on PATH by the Windows NSIS installer.
-- Tray menu: connection status, Quick Connect, pinned presets, Connect, Disconnect, Show / Hide, Quit.
+- **Live AirVPN server browser** - Pulls live server load, health, city, and entry IPv4 from AirVPN's status API with ICMP latency probing and pinned presets.
+- **Zero-prompt connects** - A small privileged background service (`SciroccoService` on Windows, `scirocco.service` on Linux) handles WireGuard and firewall operations so connects, disconnects, and server swaps never trigger UAC or polkit prompts.
+- **Warm region swaps** - When switching servers with the same profile and routing fingerprint, Scirocco updates the peer endpoint in place via `wg set` instead of tearing down and rebuilding the adapter.
+- **Kill switch and routing controls** - Privileged kill switch using Windows Filtering Platform (WFP) on Windows and `nftables` on Linux, with optional LAN bypass, split-tunnel CIDR exclusions, and DNS/MTU overrides.
+- **Selectable WireGuard ports** - Switch between AirVPN WireGuard UDP ports `1637`, `443`, `51820`, and `2018`.
+- **Auto-failover watchdog** - Detects missed handshakes, stale handshakes, and overloaded servers, automatically fails over to a healthier peer in the same country, logs tunnel activity, and sends desktop notifications.
+- **Ops CLI (`scirocco`)** - Scriptable CLI sidecar for connecting, disconnecting, listing servers, checking status (`--json`), managing the background service, and upgrading.
+- **System tray** - Connection status, Quick Connect, pinned presets, Connect/Disconnect, Show/Hide, and Quit.
 
-## Requirements
+## Install
 
-- **Windows 10/11:** `wireguard.exe` and `wg.exe` ship in `src-tauri/resources/` and are resolved from there first, falling back to `Program Files\WireGuard`. One-time elevation registers `SciroccoService` (handled by the NSIS installer or Settings -> Background service).
-- **Linux:** `wg` and `wg-quick` (`wireguard-tools`) on `PATH`, plus `systemd` and `pkexec` for the `scirocco.service` helper.
-- An AirVPN account and a WireGuard config export (or your PrivateKey + assigned tunnel address). On first run, Scirocco checks `%USERPROFILE%\Downloads\AirVPN_All-servers_UDP-1637-Entry3.conf` to migrate legacy setups; otherwise import any `.conf` or paste keys in Settings.
+Download the latest release bundle from [GitHub Releases](https://github.com/OtterBoops/scirocco/releases):
 
-## Elevation model
+- **Windows 10/11:** Run the NSIS installer (`Scirocco_*-setup.exe`). It bundles `wireguard.exe` and `wg.exe`, registers and starts `SciroccoService`, and installs `scirocco.exe` on your user `PATH` (`%LOCALAPPDATA%\Scirocco\bin`).
+- **Linux (x86_64):** Install the `.deb` package or run the `.AppImage`. Make sure `wireguard-tools` (`wg`, `wg-quick`) and `nftables` (`nft`, for the kill switch) are installed, along with `systemd` and `pkexec` for the `scirocco.service` helper.
 
-Installing a WireGuard tunnel is a system-level operation, so the GUI never does it itself:
+### First-run setup
 
+You need an AirVPN account and a WireGuard configuration export (or your `PrivateKey` and assigned tunnel address):
+
+1. Open **Settings** and import an AirVPN `.conf` file, or paste your WireGuard keys directly.
+2. On first run, Scirocco also checks `%USERPROFILE%\Downloads\AirVPN_All-servers_UDP-1637-Entry3.conf` to migrate legacy setups.
+3. Credentials are stored in `settings.json` inside the OS app config directory (`0600` on Unix) and rendered into the runtime `scirocco.conf` when connecting. Raw keys are never sent back to the UI or logged.
+
+## CLI
+
+```sh
+scirocco status [--json]
+scirocco connect <preset|country|host:port|--fastest>
+scirocco disconnect
+scirocco servers [--country <code>] [--json]
+scirocco service install|uninstall|start|stop|restart|status
+scirocco upgrade [path-to-setup.exe]
 ```
-Scirocco (unprivileged)  --JSON over \\.\pipe\scirocco-service (Win) / /run/scirocco/service.sock (Linux)-->  scirocco-service
-                                                                                                               |-- wireguard.exe / wg-quick
-                                                                                                               |-- wg show <tunnel> dump
-                                                                                                               |-- wg set <tunnel> peer <key> endpoint
+
+Examples:
+
+```sh
+scirocco connect --fastest
+scirocco connect ch
+scirocco servers --country de --json
+scirocco status --json
+scirocco disconnect
 ```
 
-- On Windows, the pipe DACL grants `Authenticated Users` generic read/write. On Linux, `/run/scirocco/service.sock` is `0600`, chowned to the installing user (`PKEXEC_UID` / `SUDO_UID` saved in `/etc/scirocco/allowed-uid`), and checked with `SO_PEERCRED` on every connection. `wireguard::validate_conf_text` rejects `PreUp`/`PostUp`/`PreDown`/`PostDown`/`SaveConfig`, unknown keys/sections, and control characters before staging `/etc/wireguard/scirocco.conf` atomically at `0600`.
-- Requests are one JSON object per line: `{"op":"ping"}`, `{"op":"install","conf":"..."}`, `{"op":"uninstall","name":"scirocco"}`, `{"op":"show","name":"scirocco"}`, `{"op":"set_endpoint","name":"scirocco","pubkey":"...","endpoint":"1.2.3.4:1637"}`, `{"op":"set_kill_switch","enabled":true,"allow_endpoint":"...","allow_lan":false}`, `{"op":"kill_switch_status"}`. Replies are `{"ok":true}` or `{"ok":false,"error":"..."}`, with `stats` on `show` and `kill_switch_active` on `kill_switch_status`.
-- If the service isn't running and the app is already elevated, it shells out to WireGuard directly. Otherwise, the connect path returns an actionable error and Settings offers one-click service installation.
-- `scirocco-service --console` (Windows) serves in the foreground, `--ping` checks whether the service answers, and `--install` / `--uninstall` / `--start` / `--stop` / `--restart` manage the service registration.
+## Architecture and elevation model
+
+Installing a WireGuard tunnel and managing firewall rules require elevated privileges, so the unprivileged GUI and CLI talk to `scirocco-service` over local IPC:
+
+```text
+Scirocco GUI / CLI (unprivileged)
+  --JSON lines over \\.\pipe\scirocco-service (Windows) or /run/scirocco/service.sock (Linux)-->
+    scirocco-service (elevated)
+      |-- wireguard.exe (WireGuardNT) / wg-quick
+      |-- wg show <tunnel> dump & wg set <tunnel> peer <key> endpoint
+      |-- Windows Filtering Platform (WFP) / nftables kill switch
+```
+
+- **Windows:** The named pipe DACL grants `Authenticated Users` generic read/write for zero-prompt interactive desktop use.
+- **Linux:** `/run/scirocco/service.sock` is `0600`, owned by the installing user (`PKEXEC_UID` / `SUDO_UID` recorded in `/etc/scirocco/allowed-uid`), and enforced via `SO_PEERCRED` on every connection. Before staging `/etc/wireguard/scirocco.conf` atomically at `0600`, `wireguard::validate_conf_text` rejects `PreUp`/`PostUp`/`PreDown`/`PostDown`/`SaveConfig`, unknown keys/sections, and control characters.
+- **Fallback:** If the service is not running and the app is already elevated, it drives WireGuard directly. Otherwise, Settings offers one-click service installation.
+- **Protocol:** One JSON object per line (`ping`, `install`, `uninstall`, `show`, `set_endpoint`, `set_kill_switch`, `kill_switch_status`), replying with `{"ok":true}` or `{"ok":false,"error":"..."}` plus `stats` on `show` and `kill_switch_active` on `kill_switch_status`.
+- **Service flags:** `scirocco-service` supports `--install`, `--uninstall`, `--start`, `--stop`, `--restart`, `--ping`, `--unlock` (clears kill switch rules), and `--console` (Windows foreground mode).
 
 ## Development
 
-```
+```sh
 npm install
 npm run build        # typecheck + bundle the frontend
-npm run tauri dev    # frontend dev server + the desktop shell
-cd src-tauri && cargo check
+npm run tauri dev    # frontend dev server + desktop shell
+cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-`npm run build` only produces `dist/`. To produce the executables and installer:
+Building installers and sidecars:
 
+```sh
+cd src-tauri && cargo build   # debug binaries under src-tauri/target/debug/
+npm run tauri build           # NSIS (Windows) or AppImage/deb (Linux) under src-tauri/target/release/bundle/
 ```
-cd src-tauri && cargo build          # debug binaries under src-tauri/target/debug/
-npm run tauri build                  # installer under src-tauri/target/release/bundle/
-```
 
-`tauri build` runs `npm run build:bundle`, which builds `scirocco-service` and `scirocco-cli` and stages them as sidecars Tauri bundles next to the app. On Windows, `src-tauri/installer.nsh` registers and starts `SciroccoService`, installs `scirocco.exe` (the CLI) to `%LOCALAPPDATA%\Scirocco\bin` on user `PATH`, and cleans both up on uninstall.
+`tauri build` runs `npm run build:bundle`, which compiles `scirocco-service` and `scirocco-cli` and stages them as Tauri sidecars (`src-tauri/binaries/*-<triple>`). `build.rs` creates placeholder sidecars so plain `cargo build` and `cargo test` work without running the staging script first.
 
-`src-tauri/binaries/scirocco-service-<triple>` and `scirocco-cli-<triple>` are generated: `build.rs` writes placeholders so plain `cargo build` and `cargo test` work before the staging script overwrites them with real binaries for release builds.
+To build and silently install an updated Windows bundle locally:
 
-## Updating
-
-```
+```sh
 npm run upgrade
 ```
 
-Builds the NSIS bundle, runs the setup with `/S`, and relaunches the app - no wizard, no UAC ceremony beyond the installer's own prompt. You can also run `scirocco upgrade [path-to-setup.exe]` from the CLI.
+## Repository layout
 
-## Layout
-
-```
-src/                       Preact UI
-  app.tsx                  state, polling, shortcuts, tray event wiring
+```text
+src/                       Preact + Tailwind v4 UI
+  app.tsx                  app state, polling, shortcuts, tray event wiring
   components/              Rail, Sidebar, StatusPanel, TemplatePicker, ThroughputChart, CountryFlag, LoadBar, Brand
-  lib/                     invoke wrappers, lookup helpers, SVG flags, shared types
+  lib/                     Tauri invoke wrappers, lookup helpers, SVG flags, shared types
 src-tauri/src/
   lib.rs                   Tauri commands, connection state machine, tray dispatch
   model.rs                 shared data models and AirVPN defaults
   airvpn.rs                AirVPN status API and public IP lookup with fallbacks
   latency.rs               ICMP latency probing
-  config.rs                WgProfile parsing/validation/rendering, fingerprinting, atomic settings persistence
-  wireguard.rs             tool resolution, WireGuard process control, dump parsing
+  config.rs                profile parsing/validation/rendering, fingerprinting, atomic settings persistence
+  wireguard.rs             tool resolution, config validation, WireGuard process control, dump parsing
   service.rs               JSON line protocol, Windows named pipe / SCM and Linux Unix socket / systemd
   killswitch.rs            WFP (Windows) and nftables (Linux) kill switch rules
   watchdog.rs              auto-failover watchdog for missed/stale handshakes and high load
   notify.rs                desktop failover notifications
   tray.rs                  tray icon and menu
   bin/scirocco-service.rs  privileged helper service entry point
-  bin/scirocco-cli.rs      CLI sidecar (status, connect, disconnect, servers, service, upgrade)
+  bin/scirocco-cli.rs      CLI sidecar
 ```
-
-## Notes
-
-- Default AirVPN presets use UDP port `1637`; the status panel displays the actual port of the active endpoint.
-- Your `WgProfile` (including `private_key` and optional `preshared_key`) is stored in `settings.json` in the OS app config directory (`0600` on Unix) and rendered into the runtime `scirocco.conf` when connecting. Raw keys are never sent back to the UI or logged.
-- The tunnel name is fixed as `scirocco`, so a cold connect replaces the previous tunnel; a warm swap moves the peer endpoint in place.
