@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::{exit, Command};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use scirocco_lib::model::{Preset, Server, Target, AIRVPN_PUBLIC_KEY};
 use scirocco_lib::service::{self, Request};
@@ -45,7 +45,7 @@ fn help() {
          scirocco disconnect\n  \
          scirocco servers [--country <code>] [--json]\n  \
          scirocco service install|uninstall|start|stop|restart|status\n  \
-         scirocco upgrade [path-to-setup.exe]\n",
+         scirocco update [--check] [--force] [path-to-setup.exe]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -215,8 +215,8 @@ fn servers_cmd(rest: &[String]) -> i32 {
     }
 
     println!(
-        "{:<16} {:<7} {:<20} {:>5}  {:<8} {}",
-        "NAME", "COUNTRY", "LOCATION", "LOAD", "HEALTH", "ENDPOINT"
+        "{:<16} {:<7} {:<20} {:>5}  {:<8} ENDPOINT",
+        "NAME", "COUNTRY", "LOCATION", "LOAD", "HEALTH"
     );
     for s in filtered {
         println!(
@@ -622,58 +622,164 @@ fn service_cmd(rest: &[String]) -> i32 {
     }
 }
 
-fn find_installer() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let mut dir = exe.parent()?.to_path_buf();
-    for _ in 0..2 {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    name.starts_with("Scirocco_") && name.ends_with("-setup.exe")
-                })
-                .map(|path| {
-                    let mtime = path
-                        .metadata()
-                        .and_then(|meta| meta.modified())
-                        .unwrap_or(std::time::UNIX_EPOCH);
-                    (mtime, path)
-                })
-                .collect();
-            candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            if let Some((_, found)) = candidates.pop() {
-                return Some(found);
-            }
-        }
-        match dir.parent() {
-            Some(parent) => dir = parent.to_path_buf(),
-            None => break,
-        }
-    }
-    None
+const RELEASES_LATEST_URL: &str =
+    "https://api.github.com/repos/OtterBoops/scirocco/releases/latest";
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
 }
 
-fn upgrade(rest: &[String]) -> i32 {
-    let installer = match rest.first() {
-        Some(path) => PathBuf::from(path),
-        None => match find_installer() {
-            Some(path) => path,
-            None => {
-                eprintln!("no Scirocco setup found next to this binary - pass the path explicitly");
-                return 1;
-            }
-        },
-    };
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
 
+#[derive(Debug, PartialEq, Eq)]
+struct UpdateArgs {
+    check_only: bool,
+    force: bool,
+    local_path: Option<PathBuf>,
+}
+
+fn parse_update_args(rest: &[String]) -> Result<UpdateArgs, String> {
+    let mut check_only = false;
+    let mut force = false;
+    let mut local_path = None;
+
+    for arg in rest {
+        match arg.as_str() {
+            "--check" => check_only = true,
+            "--force" | "-f" => force = true,
+            other if other.starts_with('-') => return Err(format!("unknown flag: {other}")),
+            path => {
+                if local_path.is_some() {
+                    return Err("update accepts at most one local installer path".into());
+                }
+                local_path = Some(PathBuf::from(path));
+            }
+        }
+    }
+
+    Ok(UpdateArgs {
+        check_only,
+        force,
+        local_path,
+    })
+}
+
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(cur), Some(next)) => next > cur,
+        _ => candidate.trim().trim_start_matches(['v', 'V']) != current.trim(),
+    }
+}
+
+fn pick_release_asset(assets: &[GithubAsset], windows: bool) -> Option<&GithubAsset> {
+    if windows {
+        assets
+            .iter()
+            .find(|a| {
+                let name = a.name.to_ascii_lowercase();
+                name.ends_with("-setup.exe") && name.contains("x64")
+            })
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+            })
+    } else {
+        assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".appimage"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".deb"))
+            })
+    }
+}
+
+async fn fetch_latest_release() -> Result<GithubRelease, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("Scirocco/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("could not build HTTP client: {e}"))?;
+
+    let response = client
+        .get(RELEASES_LATEST_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("could not reach GitHub Releases: {e}"))?;
+
+    if response.status().as_u16() == 404 {
+        return Err("no published GitHub release found yet (or repository is private)".into());
+    }
+    if !response.status().is_success() {
+        return Err(format!(
+            "GitHub Releases answered with HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+
+    response
+        .json::<GithubRelease>()
+        .await
+        .map_err(|e| format!("could not parse GitHub release metadata: {e}"))
+}
+
+async fn download_release_asset(asset: &GithubAsset, dest: &PathBuf) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .user_agent(format!("Scirocco/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("could not build HTTP client: {e}"))?;
+
+    let response = client
+        .get(&asset.browser_download_url)
+        .send()
+        .await
+        .map_err(|e| format!("could not download {}: {e}", asset.name))?;
+
+    if !response.status().is_success() {
+        return Err(format!(
+            "download failed with HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("could not read downloaded installer: {e}"))?;
+
+    std::fs::write(dest, &bytes)
+        .map_err(|e| format!("could not write {}: {e}", dest.display()))
+}
+
+fn run_local_installer(installer: &PathBuf) -> i32 {
     if !installer.is_file() {
         eprintln!("{} does not exist", installer.display());
         return 1;
     }
 
     println!("running {} silently", installer.display());
-    match Command::new(&installer).arg("/S").status() {
+    match Command::new(installer).arg("/S").status() {
         Ok(status) if status.success() => 0,
         Ok(status) => {
             eprintln!("installer exited with {status}");
@@ -683,6 +789,82 @@ fn upgrade(rest: &[String]) -> i32 {
             eprintln!("could not run {}: {err}", installer.display());
             1
         }
+    }
+}
+
+fn upgrade(rest: &[String]) -> i32 {
+    let args = match parse_update_args(rest) {
+        Ok(args) => args,
+        Err(err) => {
+            eprintln!("{err}");
+            help();
+            return 2;
+        }
+    };
+
+    if let Some(installer) = args.local_path {
+        return run_local_installer(&installer);
+    }
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("could not start async runtime: {err}");
+            return 1;
+        }
+    };
+
+    let release = match runtime.block_on(fetch_latest_release()) {
+        Ok(rel) => rel,
+        Err(err) => {
+            eprintln!("update check failed: {err}");
+            return 1;
+        }
+    };
+
+    let current = env!("CARGO_PKG_VERSION");
+    let latest = release.tag_name.trim().trim_start_matches(['v', 'V']);
+    let newer = is_newer_version(current, &release.tag_name);
+
+    if !newer && !args.force {
+        println!("scirocco {current} is up to date (latest: {latest})");
+        return 0;
+    }
+
+    let Some(asset) = pick_release_asset(&release.assets, cfg!(windows)) else {
+        eprintln!("release {} has no matching installer asset for this OS", release.tag_name);
+        return 1;
+    };
+
+    if args.check_only {
+        println!("update available: {current} -> {latest} ({})", asset.name);
+        return 0;
+    }
+
+    let dest = std::env::temp_dir().join(&asset.name);
+    println!("downloading {} ({})...", asset.name, release.tag_name);
+    if let Err(err) = runtime.block_on(download_release_asset(asset, &dest)) {
+        eprintln!("{err}");
+        return 1;
+    }
+
+    if cfg!(windows) {
+        let code = run_local_installer(&dest);
+        if code == 0 {
+            let _ = std::fs::remove_file(&dest);
+        }
+        code
+    } else {
+        #[cfg(unix)]
+        if asset.name.to_ascii_lowercase().ends_with(".appimage") {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+        }
+        println!("downloaded to {}", dest.display());
+        0
     }
 }
 
@@ -699,7 +881,7 @@ fn main() {
             "disconnect" => disconnect_cmd(rest),
             "servers" => servers_cmd(rest),
             "service" => service_cmd(rest),
-            "upgrade" => upgrade(rest),
+            "update" | "upgrade" => upgrade(rest),
             "help" | "--help" | "-h" => {
                 help();
                 0
@@ -841,5 +1023,73 @@ mod tests {
         let ch = filter_servers(&servers, Some("ch"));
         assert_eq!(ch.len(), 1);
         assert_eq!(ch[0].public_name, "Ain");
+    }
+
+    #[test]
+    fn parses_update_flags_and_optional_path() {
+        assert_eq!(
+            parse_update_args(&[]).unwrap(),
+            UpdateArgs {
+                check_only: false,
+                force: false,
+                local_path: None,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&["--check".into(), "--force".into()]).unwrap(),
+            UpdateArgs {
+                check_only: true,
+                force: true,
+                local_path: None,
+            }
+        );
+        assert_eq!(
+            parse_update_args(&["C:\\Scirocco_0.2.0-setup.exe".into()]).unwrap(),
+            UpdateArgs {
+                check_only: false,
+                force: false,
+                local_path: Some(PathBuf::from("C:\\Scirocco_0.2.0-setup.exe")),
+            }
+        );
+        assert!(parse_update_args(&["--nope".into()]).is_err());
+    }
+
+    #[test]
+    fn compares_release_semver_correctly() {
+        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.2.0", "v0.10.0"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0"));
+        assert!(!is_newer_version("0.2.0", "v0.1.9"));
+    }
+
+    #[test]
+    fn picks_matching_platform_asset_and_skips_signatures() {
+        let assets = vec![
+            GithubAsset {
+                name: "Scirocco_0.2.0_x64-setup.exe.sig".into(),
+                browser_download_url: "https://example.com/sig".into(),
+            },
+            GithubAsset {
+                name: "Scirocco_0.2.0_x64-setup.exe".into(),
+                browser_download_url: "https://example.com/exe".into(),
+            },
+            GithubAsset {
+                name: "Scirocco_0.2.0_amd64.AppImage".into(),
+                browser_download_url: "https://example.com/appimage".into(),
+            },
+            GithubAsset {
+                name: "Scirocco_0.2.0_amd64.deb".into(),
+                browser_download_url: "https://example.com/deb".into(),
+            },
+        ];
+
+        assert_eq!(
+            pick_release_asset(&assets, true).unwrap().name,
+            "Scirocco_0.2.0_x64-setup.exe"
+        );
+        assert_eq!(
+            pick_release_asset(&assets, false).unwrap().name,
+            "Scirocco_0.2.0_amd64.AppImage"
+        );
     }
 }

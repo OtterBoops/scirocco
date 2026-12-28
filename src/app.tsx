@@ -54,6 +54,7 @@ export const App = () => {
   const [latency, set_latency] = useState<Record<string, number>>({})
   const [update_info, set_update_info] = useState<UpdateInfo | null>(null)
   const [checking_update, set_checking_update] = useState(false)
+  const [installing_update, set_installing_update] = useState(false)
 
   const last_bytes = useRef<{ rx: number; tx: number; at: number } | null>(null)
   const measured_or_inflight = useRef<Set<string>>(new Set())
@@ -309,6 +310,19 @@ export const App = () => {
     }
   }
 
+  const import_from_api_key = async (api_key: string, device: string | null): Promise<boolean> => {
+    set_busy(true)
+    try {
+      set_settings(await api.importFromApiKey(api_key, device))
+      return true
+    } catch (e) {
+      set_error(String(e))
+      return false
+    } finally {
+      set_busy(false)
+    }
+  }
+
   const save_credentials = async (
     private_key: string,
     preshared_key: string | null,
@@ -469,6 +483,22 @@ export const App = () => {
     }
   }
 
+  const install_update = async () => {
+    set_installing_update(true)
+    try {
+      await api.installUpdate()
+    } catch (e) {
+      set_update_info((prev) => ({
+        available: prev?.available ?? false,
+        version: prev?.version ?? null,
+        notes: prev?.notes ?? null,
+        error: String(e),
+      }))
+    } finally {
+      set_installing_update(false)
+    }
+  }
+
   const candidates = useMemo(() => {
     const seen = new Set<string>()
     for (const preset of settings?.presets ?? []) seen.add(preset.endpoint)
@@ -581,6 +611,7 @@ export const App = () => {
             on_disconnect={() => void run_disconnect()}
             on_enable_service={() => void service_control('install')}
             on_import={() => void pick_conf()}
+            on_import_api_key={(api_key, device) => import_from_api_key(api_key, device)}
             on_save={(private_key, preshared_key, address) =>
               save_credentials(private_key, preshared_key, address)
             }
@@ -596,8 +627,10 @@ export const App = () => {
             on_notify_on_failover={(enabled) => void toggle_notify_on_failover(enabled)}
             on_routing={apply_routing_config}
             on_check_updates={() => void check_updates()}
+            on_install_update={() => void install_update()}
             update_info={update_info}
             checking_update={checking_update}
+            installing_update={installing_update}
             on_service_control={(action) => void service_control(action)}
           />
         </section>

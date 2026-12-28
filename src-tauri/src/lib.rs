@@ -855,6 +855,17 @@ fn import_wg_conf(app: AppHandle, path: String) -> Result<Settings, String> {
 }
 
 #[tauri::command]
+async fn import_from_api_key(
+    app: AppHandle,
+    api_key: String,
+    device: Option<String>,
+) -> Result<Settings, String> {
+    let profile = airvpn::fetch_wg_conf_by_api_key(&api_key, device.as_deref()).await?;
+    config::save_profile(&app, profile)?;
+    Ok(get_settings(app))
+}
+
+#[tauri::command]
 fn save_wg_credentials(
     app: AppHandle,
     private_key: Option<String>,
@@ -994,6 +1005,29 @@ async fn check_updates(app: AppHandle) -> UpdateInfo {
             ..Default::default()
         },
     }
+}
+
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = app
+        .updater()
+        .map_err(|e| format!("Updater unavailable: {e}"))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format!("Could not check for updates: {e}"))?
+    else {
+        return Err("Scirocco is already up to date.".into());
+    };
+
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| format!("Update install failed: {e}"))?;
+
+    app.restart();
 }
 
 #[tauri::command]
@@ -1281,6 +1315,7 @@ pub fn run() {
             fetch_servers,
             get_settings,
             import_wg_conf,
+            import_from_api_key,
             save_wg_credentials,
             add_preset,
             remove_preset,
@@ -1298,6 +1333,7 @@ pub fn run() {
             get_events,
             control_service,
             check_updates,
+            install_update,
             measure_latency,
             get_snapshot,
             connect,

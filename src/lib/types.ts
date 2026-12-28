@@ -139,6 +139,7 @@ export interface StatusPanelProps {
   on_disconnect: () => void
   on_enable_service: () => void
   on_import: () => void
+  on_import_api_key: (api_key: string, device: string | null) => Promise<boolean>
   on_save: (private_key: string, preshared_key: string | null, address: string) => Promise<boolean>
   on_zoom: (factor: number) => void
   on_autostart: (enabled: boolean) => void
@@ -155,8 +156,10 @@ export interface StatusPanelProps {
     mtu_override: number | null,
   ) => Promise<string | null>
   on_check_updates: () => void
+  on_install_update: () => void
   update_info: UpdateInfo | null
   checking_update: boolean
+  installing_update: boolean
   on_service_control: (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') => void
 }
 
@@ -164,5 +167,6 @@ export interface TemplatePickerProps {
   settings: Settings | null
   busy: boolean
   on_import: () => void
+  on_import_api_key: (api_key: string, device: string | null) => Promise<boolean>
   on_save: (private_key: string, preshared_key: string | null, address: string) => Promise<boolean>
 }

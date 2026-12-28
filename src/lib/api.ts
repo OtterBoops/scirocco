@@ -4,6 +4,8 @@ import type { EnvInfo, Preset, Server, Settings, TunnelEvent, TunnelSnapshot, Up
 export const fetchServers = () => invoke<Server[]>('fetch_servers')
 export const loadSettings = () => invoke<Settings>('get_settings')
 export const importWgConf = (path: string) => invoke<Settings>('import_wg_conf', { path })
+export const importFromApiKey = (api_key: string, device: string | null) =>
+  invoke<Settings>('import_from_api_key', { apiKey: api_key, device })
 export const saveWgCredentials = (
   private_key: string | null,
   preshared_key: string | null,
@@ -44,6 +46,7 @@ export const setRoutingConfig = (
     mtuOverride: mtu_override,
   })
 export const checkUpdates = () => invoke<UpdateInfo>('check_updates')
+export const installUpdate = () => invoke<void>('install_update')
 export const controlService = (action: 'install' | 'start' | 'stop' | 'restart' | 'uninstall') =>
   invoke<EnvInfo>('control_service', { action })
 export const measureLatency = (endpoints: string[]) =>

@@ -110,6 +110,7 @@ const SettingsView = (props: StatusPanelProps) => {
     env,
     busy,
     on_import,
+    on_import_api_key,
     on_save,
     on_enable_service,
     on_zoom,
@@ -121,8 +122,10 @@ const SettingsView = (props: StatusPanelProps) => {
     on_notify_on_failover,
     on_routing,
     on_check_updates,
+    on_install_update,
     update_info,
     checking_update,
+    installing_update,
     on_service_control,
   } = props
   const has_wireguard = env !== null && (env.wireguard_exe !== null || env.wg_exe !== null)
@@ -194,7 +197,13 @@ const SettingsView = (props: StatusPanelProps) => {
         <p class="mt-0.5 text-[11px] text-dim">AirVPN credentials, background service and display.</p>
       </div>
 
-      <TemplatePicker settings={settings} busy={busy} on_import={on_import} on_save={on_save} />
+      <TemplatePicker
+        settings={settings}
+        busy={busy}
+        on_import={on_import}
+        on_import_api_key={on_import_api_key}
+        on_save={on_save}
+      />
 
       <section class="rounded-2xl border border-white/[0.07] bg-card px-5 py-4">
         <div class="flex items-center justify-between gap-3">
@@ -389,14 +398,26 @@ const SettingsView = (props: StatusPanelProps) => {
                 ? `Version ${update_info.version} is available.`
                 : 'Scirocco is up to date.'}
         </p>
-        <button
-          type="button"
-          onClick={on_check_updates}
-          disabled={checking_update}
-          class="mt-3 rounded-lg border border-white/[0.09] bg-white/[0.04] px-3 py-1.5 text-[13px] font-medium text-text transition-colors hover:bg-white/[0.08] disabled:opacity-50"
-        >
-          {checking_update ? 'Checking…' : 'Check for updates'}
-        </button>
+        <div class="mt-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={on_check_updates}
+            disabled={checking_update || installing_update}
+            class="rounded-lg border border-white/[0.09] bg-white/[0.04] px-3 py-1.5 text-[13px] font-medium text-text transition-colors hover:bg-white/[0.08] disabled:opacity-50"
+          >
+            {checking_update ? 'Checking…' : 'Check for updates'}
+          </button>
+          {update_info?.available && (
+            <button
+              type="button"
+              onClick={on_install_update}
+              disabled={checking_update || installing_update}
+              class="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-semibold text-[#06222e] transition-colors hover:bg-accent-soft disabled:opacity-50"
+            >
+              {installing_update ? 'Installing…' : `Install v${update_info.version}`}
+            </button>
+          )}
+        </div>
       </section>
 
       <section class="rounded-2xl border border-white/[0.07] bg-card p-5">
