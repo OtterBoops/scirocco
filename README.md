@@ -8,7 +8,7 @@ Fast, self-contained WireGuard desktop client and CLI for [AirVPN](https://airvp
 - **Zero-prompt connects** - A small privileged background service (`SciroccoService` on Windows, `scirocco.service` on Linux) handles WireGuard and firewall operations so connects, disconnects, and server swaps never trigger UAC or polkit prompts.
 - **Warm region swaps** - When switching servers with the same profile and routing fingerprint, Scirocco updates the peer endpoint in place via `wg set` instead of tearing down and rebuilding the adapter.
 - **Kill switch and routing controls** - Privileged kill switch using Windows Filtering Platform (WFP) on Windows and `nftables` on Linux, with optional LAN bypass, split-tunnel CIDR exclusions, and DNS/MTU overrides.
-- **Selectable WireGuard ports** - Switch between AirVPN WireGuard UDP ports `1637`, `443`, `51820`, and `2018`.
+- **Selectable WireGuard ports** - Switch between AirVPN WireGuard UDP ports `1637`, `51820`, and `47107`.
 - **Auto-failover watchdog** - Detects missed handshakes, stale handshakes, and overloaded servers, automatically fails over to a healthier peer in the same country, logs tunnel activity, and sends desktop notifications.
 - **Ops CLI (`scirocco`)** - Scriptable CLI sidecar for connecting, disconnecting, listing servers, checking status (`--json`), managing the background service, and upgrading.
 - **System tray** - Connection status, Quick Connect, pinned presets, Connect/Disconnect, Show/Hide, and Quit.

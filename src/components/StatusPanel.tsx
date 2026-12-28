@@ -6,7 +6,7 @@ import { format_bytes, format_rate, format_uptime } from '../lib/lookup'
 import type { StatusPanelProps, TunnelEventKind, TunnelState } from '../lib/types'
 
 const ZOOMS = [0.85, 0.9, 1, 1.1, 1.25]
-const WG_PORTS = [1637, 443, 51820, 2018]
+const WG_PORTS = [1637, 51820, 47107]
 const WINDOWS = [2, 5, 10]
 const SAMPLES_PER_MINUTE = 30
 

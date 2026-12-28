@@ -11,7 +11,7 @@ use crate::model::{Preset, Target, WgProfile};
 
 pub const APP_IDENTIFIER: &str = "space.ottr.scirocco";
 pub const TUNNEL_NAME: &str = "scirocco";
-pub const ALLOWED_WG_PORTS: [u16; 4] = [1637, 443, 51820, 2018];
+pub const ALLOWED_WG_PORTS: [u16; 3] = [1637, 51820, 47107];
 pub const DEFAULT_WG_PORT: u16 = 1637;
 pub const LAN_BYPASS_CIDRS: [&str; 5] = [
     "10.0.0.0/8",
@@ -1207,8 +1207,9 @@ mod tests {
 
     #[test]
     fn wg_port_and_auto_failover_default_and_round_trip() {
-        assert_eq!(ALLOWED_WG_PORTS, [1637, 443, 51820, 2018]);
-        assert_eq!(normalize_wg_port(443), 443);
+        assert_eq!(ALLOWED_WG_PORTS, [1637, 51820, 47107]);
+        assert_eq!(normalize_wg_port(47107), 47107);
+        assert_eq!(normalize_wg_port(443), DEFAULT_WG_PORT);
         assert_eq!(normalize_wg_port(9999), DEFAULT_WG_PORT);
 
         let defaults: Persisted = serde_json::from_str(r#"{"template_path":null}"#).expect("parse");
@@ -1219,10 +1220,10 @@ mod tests {
         assert!(defaults.notify_on_failover);
 
         let custom: Persisted = serde_json::from_str(
-            r#"{"wg_port":2018,"auto_failover":false,"kill_switch":true,"allow_lan":true,"notify_on_failover":false}"#,
+            r#"{"wg_port":47107,"auto_failover":false,"kill_switch":true,"allow_lan":true,"notify_on_failover":false}"#,
         )
         .expect("parse");
-        assert_eq!(custom.wg_port, 2018);
+        assert_eq!(custom.wg_port, 47107);
         assert!(!custom.auto_failover);
         assert!(custom.kill_switch);
         assert!(custom.allow_lan);
