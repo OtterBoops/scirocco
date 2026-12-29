@@ -39,10 +39,6 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "resources": [
-      "resources/wireguard.exe",
-      "resources/wg.exe"
-    ],
     "externalBin": [
       "binaries/scirocco-service",
       "binaries/scirocco-cli"

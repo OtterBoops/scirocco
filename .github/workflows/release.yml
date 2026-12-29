@@ -89,6 +89,21 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Fetch WireGuard Windows binaries
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP "wireguard-amd64.msi"
+          $out = Join-Path $env:RUNNER_TEMP "wg-extract"
+          Invoke-WebRequest -Uri "https://download.wireguard.com/windows-client/wireguard-amd64-0.5.3.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$out`"" -Wait -NoNewWindow
+          New-Item -ItemType Directory -Force -Path "src-tauri/resources" | Out-Null
+          $wgExe = Get-ChildItem -Path $out -Recurse -Filter "wireguard.exe" | Select-Object -First 1
+          $wgCli = Get-ChildItem -Path $out -Recurse -Filter "wg.exe" | Select-Object -First 1
+          if (-not $wgExe -or -not $wgCli) { throw "Failed to extract wireguard.exe and wg.exe from MSI" }
+          Copy-Item $wgExe.FullName "src-tauri/resources/wireguard.exe" -Force
+          Copy-Item $wgCli.FullName "src-tauri/resources/wg.exe" -Force
+
       - name: Stage sidecar binaries
         run: node scripts/stage-service.mjs
 

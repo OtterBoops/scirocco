@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": [
+      "resources/wireguard.exe",
+      "resources/wg.exe"
+    ]
+  }
+}
