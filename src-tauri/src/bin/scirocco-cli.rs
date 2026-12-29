@@ -774,15 +774,52 @@ async fn download_release_asset(asset: &GithubAsset, dest: &PathBuf) -> Result<(
         .map_err(|e| format!("could not write {}: {e}", dest.display()))
 }
 
+#[cfg(windows)]
+fn gui_is_running() -> bool {
+    Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq Scirocco.exe", "/NH"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .to_ascii_lowercase()
+                .contains("scirocco.exe")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn relaunch_gui() {
+    let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(base) = local_app_data {
+        candidates.push(base.join("Scirocco").join("Scirocco.exe"));
+        candidates.push(base.join("Programs").join("Scirocco").join("Scirocco.exe"));
+    }
+    candidates.push(PathBuf::from(r"C:\Program Files\Scirocco\Scirocco.exe"));
+
+    if let Some(exe) = candidates.into_iter().find(|p| p.is_file()) {
+        let _ = Command::new(exe).spawn();
+    }
+}
+
 fn run_local_installer(installer: &PathBuf) -> i32 {
     if !installer.is_file() {
         eprintln!("{} does not exist", installer.display());
         return 1;
     }
 
+    #[cfg(windows)]
+    let was_running = gui_is_running();
+
     println!("running {} silently", installer.display());
     match Command::new(installer).arg("/S").status() {
-        Ok(status) if status.success() => 0,
+        Ok(status) if status.success() => {
+            #[cfg(windows)]
+            if was_running {
+                relaunch_gui();
+            }
+            0
+        }
         Ok(status) => {
             eprintln!("installer exited with {status}");
             1
