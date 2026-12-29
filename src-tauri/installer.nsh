@@ -30,6 +30,10 @@
 
   ${If} ${FileExists} "$INSTDIR\scirocco-cli.exe"
     CreateDirectory "$LOCALAPPDATA\Scirocco\bin"
+    Delete "$LOCALAPPDATA\Scirocco\bin\scirocco.exe.old"
+    IfFileExists "$LOCALAPPDATA\Scirocco\bin\scirocco.exe" 0 +3
+      Rename "$LOCALAPPDATA\Scirocco\bin\scirocco.exe" "$LOCALAPPDATA\Scirocco\bin\scirocco.exe.old"
+      Delete /REBOOTOK "$LOCALAPPDATA\Scirocco\bin\scirocco.exe.old"
     CopyFiles /SILENT "$INSTDIR\scirocco-cli.exe" "$LOCALAPPDATA\Scirocco\bin\scirocco.exe"
     ReadRegStr $1 HKCU "Software\Scirocco" "CliOnPath"
     ${If} $1 != "1"
@@ -54,6 +58,7 @@
   nsExec::ExecToLog 'sc.exe delete SciroccoService'
   Pop $0
   Delete "$LOCALAPPDATA\Scirocco\bin\scirocco.exe"
+  Delete "$LOCALAPPDATA\Scirocco\bin\scirocco.exe.old"
   RMDir "$LOCALAPPDATA\Scirocco\bin"
   RMDir "$LOCALAPPDATA\Scirocco"
   nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -Command $\"$$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $$true); if ($$k) { $$p = $$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$t = '$LOCALAPPDATA\Scirocco\bin'.TrimEnd('\'); $$parts = ($$p -split ';') | Where-Object { $$_ -and $$_.TrimEnd('\') -ine $$t }; $$k.SetValue('Path', ($$parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString); $$k.Close() }$\""
