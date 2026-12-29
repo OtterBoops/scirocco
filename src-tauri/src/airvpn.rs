@@ -9,11 +9,17 @@ const GENERATOR_URL: &str = "https://airvpn.org/api/generator/";
 static STATUS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static IP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+#[allow(deprecated)]
+pub fn ensure_tls_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 fn client() -> Result<&'static reqwest::Client, String> {
     if let Some(client) = STATUS_CLIENT.get() {
         return Ok(client);
     }
 
+    ensure_tls_provider();
     let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent("Scirocco/0.1")

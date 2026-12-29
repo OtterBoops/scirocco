@@ -714,6 +714,7 @@ fn pick_release_asset(assets: &[GithubAsset], windows: bool) -> Option<&GithubAs
 }
 
 async fn fetch_latest_release() -> Result<GithubRelease, String> {
+    airvpn::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent(format!("Scirocco/{}", env!("CARGO_PKG_VERSION")))
@@ -744,6 +745,7 @@ async fn fetch_latest_release() -> Result<GithubRelease, String> {
 }
 
 async fn download_release_asset(asset: &GithubAsset, dest: &PathBuf) -> Result<(), String> {
+    airvpn::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
         .user_agent(format!("Scirocco/{}", env!("CARGO_PKG_VERSION")))

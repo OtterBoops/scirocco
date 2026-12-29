@@ -9,7 +9,15 @@ const SIDECARS = ['scirocco-service', 'scirocco-cli']
 
 execFileSync(
   'cargo',
-  ['build', '--release', '--manifest-path', manifest, ...SIDECARS.flatMap((name) => ['--bin', name])],
+  [
+    'build',
+    '--release',
+    '--features',
+    'tauri/custom-protocol',
+    '--manifest-path',
+    manifest,
+    ...SIDECARS.flatMap((name) => ['--bin', name]),
+  ],
   { stdio: 'inherit' },
 )
 

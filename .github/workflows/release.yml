@@ -70,6 +70,7 @@ jobs:
         with:
           workspaces: src-tauri -> target
           key: ${{ matrix.target }}
+          cache-on-failure: true
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -84,7 +85,8 @@ jobs:
             libxdo-dev \
             libssl-dev \
             libayatana-appindicator3-dev \
-            librsvg2-dev
+            librsvg2-dev \
+            mold
 
       - name: Install frontend dependencies
         run: npm ci
@@ -104,9 +106,6 @@ jobs:
           Copy-Item $wgExe.FullName "src-tauri/resources/wireguard.exe" -Force
           Copy-Item $wgCli.FullName "src-tauri/resources/wg.exe" -Force
 
-      - name: Stage sidecar binaries
-        run: node scripts/stage-service.mjs
-
       - name: Check signing key availability
         id: signing
         shell: bash
@@ -121,7 +120,9 @@ jobs:
 
       - name: Build app and bundles (unsigned fallback)
         if: steps.signing.outputs.has_key != 'true'
-        run: npm run tauri build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+        env:
+          RUSTFLAGS: ${{ matrix.platform == 'ubuntu-22.04' && '-C link-arg=-fuse-ld=mold' || '' }}
+        run: npm run tauri build -- --bundles ${{ matrix.bundles }}
 
       - name: Build and upload to draft release
         if: steps.signing.outputs.has_key == 'true'
@@ -130,13 +131,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          RUSTFLAGS: ${{ matrix.platform == 'ubuntu-22.04' && '-C link-arg=-fuse-ld=mold' || '' }}
         with:
           tagName: ${{ env.TAG }}
           releaseName: Scirocco ${{ env.TAG }}
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          args: --bundles ${{ matrix.bundles }}
 
   publish:
     name: Publish release
