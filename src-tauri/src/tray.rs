@@ -46,6 +46,10 @@ fn menu_flags(state: &str) -> (bool, bool, bool) {
     (!is_transitioning(state), !live, live)
 }
 
+fn preset_id_from_menu_id(id: &str) -> Option<&str> {
+    id.strip_prefix("preset:")
+}
+
 fn build_menu(
     app: &AppHandle,
     presets: &[Preset],
@@ -150,17 +154,22 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
                         quit_inner(handle).await;
                     });
                 }
-                other if other.starts_with("preset:") => {
-                    let key = other.trim_start_matches("preset:").to_string();
-                    if let Some(preset) = config::presets(app).into_iter().find(|p| p.id == key) {
-                        tauri::async_runtime::spawn(async move {
-                            let _ =
-                                connect_inner(handle, preset.endpoint, preset.label, preset.region)
-                                    .await;
-                        });
+                other => {
+                    if let Some(key) = preset_id_from_menu_id(other) {
+                        if let Some(preset) = config::presets(app).into_iter().find(|p| p.id == key)
+                        {
+                            tauri::async_runtime::spawn(async move {
+                                let _ = connect_inner(
+                                    handle,
+                                    preset.endpoint,
+                                    preset.label,
+                                    preset.region,
+                                )
+                                .await;
+                            });
+                        }
                     }
                 }
-                _ => {}
             }
         })
         .on_tray_icon_event(|tray, event| {
@@ -228,5 +237,17 @@ mod tests {
         assert!(!is_live("disconnected"));
         assert!(!is_live("error"));
         assert!(!is_live(""));
+    }
+
+    #[test]
+    fn preset_menu_id_strips_only_one_prefix() {
+        assert_eq!(preset_id_from_menu_id("preset:home"), Some("home"));
+        assert_eq!(
+            preset_id_from_menu_id("preset:preset:home"),
+            Some("preset:home")
+        );
+        assert_eq!(preset_id_from_menu_id("preset:"), Some(""));
+        assert_eq!(preset_id_from_menu_id("home"), None);
+        assert_eq!(preset_id_from_menu_id("presets:home"), None);
     }
 }
