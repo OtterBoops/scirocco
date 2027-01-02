@@ -1016,7 +1016,12 @@ pub fn render_conf(
     out.push_str(&format!("DNS = {dns}\n"));
     out.push_str("\n[Peer]\n");
     out.push_str(&format!("PublicKey = {public_key}\n"));
-    if let Some(preshared) = profile.preshared_key.as_deref().filter(|key| !key.is_empty()) {
+    if let Some(preshared) = profile
+        .preshared_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
         out.push_str(&format!("PresharedKey = {preshared}\n"));
     }
     out.push_str(&format!("Endpoint = {endpoint}\n"));
@@ -1180,6 +1185,27 @@ mod tests {
         assert!(conf.contains("PublicKey = test-public"));
         assert!(conf.contains("PresharedKey = test-shared"));
         assert!(conf.contains("Endpoint = 198.54.129.54:1637"));
+    }
+
+    #[test]
+    fn render_conf_trims_and_omits_whitespace_only_preshared_key() {
+        let blank = WgProfile {
+            private_key: "private".into(),
+            address: "10.0.0.2/32".into(),
+            preshared_key: Some("   ".into()),
+            ..Default::default()
+        };
+        let conf =
+            render_conf(&blank, "1.2.3.4:1637", &RoutingConfig::default()).expect("render blank");
+        assert!(!conf.contains("PresharedKey"));
+
+        let padded = WgProfile {
+            preshared_key: Some("  test-shared  ".into()),
+            ..blank
+        };
+        let conf =
+            render_conf(&padded, "1.2.3.4:1637", &RoutingConfig::default()).expect("render padded");
+        assert!(conf.contains("PresharedKey = test-shared\n"));
     }
 
     #[test]
