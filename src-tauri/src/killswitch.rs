@@ -190,9 +190,9 @@ pub fn is_active() -> bool {
 fn apply_platform(
     endpoints: &[EndpointTarget],
     allow_lan: bool,
-    _require_tunnel: bool,
+    require_tunnel: bool,
 ) -> Result<(), String> {
-    linux::apply(endpoints, allow_lan)
+    linux::apply(endpoints, allow_lan, require_tunnel)
 }
 
 #[cfg(target_os = "linux")]
@@ -253,7 +253,7 @@ mod linux {
     pub fn apply(
         endpoints: &[EndpointTarget],
         allow_lan: bool,
-        require_tunnel: bool,
+        _require_tunnel: bool,
     ) -> Result<(), String> {
         let ruleset = render_nft_ruleset(endpoints, allow_lan, crate::config::TUNNEL_NAME);
         let mut child = Command::new("nft")
