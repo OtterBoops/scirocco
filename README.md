@@ -25,7 +25,7 @@ Download the latest release bundle from [GitHub Releases](https://github.com/Ott
 You need an AirVPN account and a WireGuard configuration export (or your `PrivateKey` and assigned tunnel address):
 
 1. Open **Settings** and import an AirVPN `.conf` file, fetch your keys once with an AirVPN API key (`airvpn.org/apisettings`), or paste your WireGuard keys directly.
-2. On first run, Scirocco also checks `%USERPROFILE%\Downloads\AirVPN_All-servers_UDP-1637-Entry3.conf` to migrate legacy setups.
+2. On first run, Scirocco also checks `%USERPROFILE%\Downloads\AirVPN_All-servers_UDP-1637-Entry3.conf` (Windows) or `$HOME/Downloads/AirVPN_All-servers_UDP-1637-Entry3.conf` (Linux) to migrate legacy setups.
 3. Credentials are stored in `settings.json` inside the OS app config directory (`0600` on Unix) and rendered into the runtime `scirocco.conf` when connecting. Raw keys are never sent back to the UI or logged.
 
 ## CLI
@@ -49,7 +49,7 @@ scirocco status --json
 scirocco disconnect
 ```
 
-`connect` and `disconnect` follow the saved kill switch and LAN bypass settings (arming/updating on connect and clearing on disconnect or rollback). `update` downloads the matching GitHub release and its `.sig` file, verifies the minisign signature against the embedded updater public key before installing, and relaunches the GUI on Windows if it was running.
+`connect` and `disconnect` follow the saved kill switch and LAN bypass settings (arming/updating on connect and clearing on disconnect or rollback). `update` downloads the matching GitHub release and its `.sig` file and verifies the minisign signature against the embedded updater public key; on Windows it then runs the installer silently and relaunches the GUI if it was running, while on Linux it saves the file under `$XDG_DATA_HOME/space.ottr.scirocco/updates/` (default `~/.local/share/space.ottr.scirocco/updates/`), marks `.AppImage` downloads executable (`0755`), and prints the path for manual installation.
 
 ## Architecture and elevation model
 
@@ -83,8 +83,9 @@ cargo test --manifest-path src-tauri/Cargo.toml
 Building installers and sidecars:
 
 ```sh
-cd src-tauri && cargo build   # debug binaries under src-tauri/target/debug/
-npm run tauri build           # NSIS (Windows) or AppImage/deb (Linux) under src-tauri/target/release/bundle/
+cd src-tauri && cargo build                    # debug binaries under src-tauri/target/debug/
+npm run tauri build                            # NSIS (Windows, default target in tauri.conf.json)
+npm run tauri build -- --bundles appimage,deb  # AppImage/deb (Linux) under src-tauri/target/release/bundle/
 ```
 
 `tauri build` runs `npm run build:bundle`, which compiles `scirocco-service` and `scirocco-cli` and stages them as Tauri sidecars (`src-tauri/binaries/*-<triple>`). `build.rs` creates placeholder sidecars so plain `cargo build` and `cargo test` work without running the staging script first.
