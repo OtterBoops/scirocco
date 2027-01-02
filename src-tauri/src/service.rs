@@ -1,4 +1,6 @@
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +9,9 @@ use crate::wireguard::{self, PeerStats, Tools};
 pub const PIPE_NAME: &str = r"\\.\pipe\scirocco-service";
 pub const SERVICE_NAME: &str = "SciroccoService";
 pub const SERVICE_DISPLAY: &str = "Scirocco Tunnel Service";
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+
+static DISPATCH_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -26,6 +31,8 @@ pub enum Request {
         allow_endpoint: Option<String>,
         #[serde(default)]
         allow_lan: bool,
+        #[serde(default)]
+        require_tunnel: bool,
     },
     KillSwitchStatus,
 }
@@ -93,18 +100,86 @@ pub fn parse_request(line: &str) -> Result<Request, String> {
     serde_json::from_str(line.trim()).map_err(|e| format!("malformed request: {e}"))
 }
 
+fn validate_tunnel_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("request needs a tunnel name".into());
+    }
+    if trimmed != crate::config::TUNNEL_NAME {
+        return Err(format!(
+            "unsupported tunnel name '{trimmed}'; only '{}' is permitted",
+            crate::config::TUNNEL_NAME
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    out.clear();
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if raw.is_empty() {
+                return Ok(false);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "IPC request line exceeded maximum length",
+                ));
+            }
+            raw.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = buf.len();
+        if total + len > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "IPC request line exceeded maximum length",
+            ));
+        }
+        raw.extend_from_slice(buf);
+        total += len;
+        reader.consume(len);
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    *out = text;
+    Ok(true)
+}
+
 pub fn dispatch(request: Request, tools: &Tools) -> Response {
     match request {
         Request::Ping => Response::done(),
         Request::Install { conf } => {
-            let path = Path::new(conf.trim());
-            if conf.trim().is_empty() {
+            let _guard = DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let trimmed = conf.trim();
+            if trimmed.is_empty() {
                 return Response::failed("install needs a config path");
             }
-            if let Ok(body) = std::fs::read_to_string(path) {
-                if let Err(e) = wireguard::validate_conf_text(&body) {
-                    return Response::failed(e);
+            let path = Path::new(trimmed);
+            let body = match std::fs::read_to_string(path) {
+                Ok(body) => body,
+                Err(e) => {
+                    return Response::failed(format!(
+                        "Could not read runtime config {}: {e}",
+                        path.display()
+                    ));
                 }
+            };
+            if let Err(e) = wireguard::validate_conf_text(&body) {
+                return Response::failed(e);
             }
             match wireguard::install(tools, path) {
                 Ok(()) => Response::done(),
@@ -112,19 +187,22 @@ pub fn dispatch(request: Request, tools: &Tools) -> Response {
             }
         }
         Request::Uninstall { name } => {
-            if name.trim().is_empty() {
-                return Response::failed("uninstall needs a tunnel name");
-            }
-            match wireguard::uninstall(tools, name.trim()) {
+            let _guard = DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let name = match validate_tunnel_name(&name) {
+                Ok(n) => n,
+                Err(e) => return Response::failed(e),
+            };
+            match wireguard::uninstall(tools, name) {
                 Ok(()) => Response::done(),
                 Err(e) => Response::failed(e),
             }
         }
         Request::Show { name } => {
-            if name.trim().is_empty() {
-                return Response::failed("show needs a tunnel name");
-            }
-            match wireguard::show(tools, name.trim()) {
+            let name = match validate_tunnel_name(&name) {
+                Ok(n) => n,
+                Err(e) => return Response::failed(e),
+            };
+            match wireguard::show(tools, name) {
                 Ok(stats) => Response::with_stats(stats),
                 Err(e) => Response::failed(e),
             }
@@ -134,14 +212,19 @@ pub fn dispatch(request: Request, tools: &Tools) -> Response {
             pubkey,
             endpoint,
         } => {
-            if name.trim().is_empty() || pubkey.trim().is_empty() {
+            let _guard = DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let name = match validate_tunnel_name(&name) {
+                Ok(n) => n,
+                Err(e) => return Response::failed(e),
+            };
+            if pubkey.trim().is_empty() {
                 return Response::failed("set_endpoint needs a tunnel name and a peer key");
             }
             let endpoint = match crate::config::validate_endpoint(&endpoint) {
                 Ok(value) => value,
                 Err(e) => return Response::failed(e),
             };
-            match wireguard::set_endpoint(tools, name.trim(), pubkey.trim(), &endpoint) {
+            match wireguard::set_endpoint(tools, name, pubkey.trim(), &endpoint) {
                 Ok(()) => Response::done(),
                 Err(e) => Response::failed(e),
             }
@@ -150,10 +233,19 @@ pub fn dispatch(request: Request, tools: &Tools) -> Response {
             enabled,
             allow_endpoint,
             allow_lan,
-        } => match crate::killswitch::set(enabled, allow_endpoint.as_deref(), allow_lan) {
-            Ok(()) => Response::done(),
-            Err(e) => Response::failed(e),
-        },
+            require_tunnel,
+        } => {
+            let _guard = DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            match crate::killswitch::set_with_options(
+                enabled,
+                allow_endpoint.as_deref(),
+                allow_lan,
+                require_tunnel,
+            ) {
+                Ok(()) => Response::done(),
+                Err(e) => Response::failed(e),
+            }
+        }
         Request::KillSwitchStatus => Response::with_kill_switch(crate::killswitch::is_active()),
     }
 }
@@ -315,7 +407,9 @@ mod win {
         };
 
         let mut line = String::new();
-        while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+        while super::read_bounded_line(&mut reader, &mut line, super::MAX_IPC_LINE_BYTES)
+            .unwrap_or(false)
+        {
             let answer = {
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
@@ -579,9 +673,19 @@ mod win {
         }
     }
 
+    fn already_stopped(err: &str) -> bool {
+        err.contains("1062") || err.to_ascii_lowercase().contains("has not been started")
+    }
+
     pub fn stop_self() -> Result<(), String> {
-        let _ = sc(&["stop", SERVICE_NAME]);
-        wait_for_state("STOPPED", 20);
+        match sc(&["stop", SERVICE_NAME]) {
+            Ok(_) => {}
+            Err(err) if already_stopped(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        if !wait_for_state("STOPPED", 20) {
+            return Err(format!("{SERVICE_NAME} did not stop in time"));
+        }
         Ok(())
     }
 
@@ -684,7 +788,19 @@ pub fn entry() {
     }
 
     if has("--unlock") {
-        match crate::killswitch::clear() {
+        let result = if ping() {
+            call(&Request::SetKillSwitch {
+                enabled: false,
+                allow_endpoint: None,
+                allow_lan: false,
+                require_tunnel: false,
+            })
+            .and_then(|resp| resp.into_result())
+            .map(|_| ())
+        } else {
+            crate::killswitch::clear()
+        };
+        match result {
             Ok(()) => println!("kill switch cleared"),
             Err(err) => {
                 eprintln!("unlock failed: {err}");
@@ -803,6 +919,7 @@ mod tests {
                 enabled: true,
                 allow_endpoint: Some("1.2.3.4:1637".into()),
                 allow_lan: true,
+                require_tunnel: false,
             }
         );
         assert_eq!(
@@ -811,6 +928,7 @@ mod tests {
                 enabled: false,
                 allow_endpoint: None,
                 allow_lan: false,
+                require_tunnel: false,
             }
         );
         assert_eq!(
@@ -894,6 +1012,73 @@ mod tests {
     fn into_result_surfaces_the_error() {
         let err = Response::failed("nope").into_result().unwrap_err();
         assert_eq!(err, "nope");
+    }
+
+    #[test]
+    fn rejects_non_scirocco_tunnel_names() {
+        let tools = Tools::default();
+        for req in [
+            r#"{"op":"uninstall","name":"other-vpn"}"#,
+            r#"{"op":"show","name":"wg0"}"#,
+            r#"{"op":"set_endpoint","name":"wg0","pubkey":"abc","endpoint":"1.2.3.4:1637"}"#,
+        ] {
+            let parsed: Response = serde_json::from_str(&handle_line(req, &tools)).unwrap();
+            assert!(!parsed.ok, "should reject {req}");
+            assert!(
+                parsed.error.unwrap().contains("unsupported tunnel name"),
+                "unexpected error for {req}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_fails_closed_on_missing_or_malicious_conf() {
+        let tools = Tools::default();
+        let missing = std::env::temp_dir().join(format!(
+            "scirocco-nonexistent-{}.conf",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let req = serde_json::to_string(&Request::Install {
+            conf: missing.display().to_string(),
+        })
+        .unwrap();
+        let parsed: Response = serde_json::from_str(&handle_line(&req, &tools)).unwrap();
+        assert!(!parsed.ok);
+        assert!(parsed.error.unwrap().contains("Could not read runtime config"));
+
+        let bad_conf = std::env::temp_dir().join(format!(
+            "scirocco-malicious-{}.conf",
+            std::process::id()
+        ));
+        std::fs::write(
+            &bad_conf,
+            "[Interface]\nAddress = 10.0.0.2/32\nPrivateKey = priv\nPostUp = calc.exe\n\n[Peer]\nPublicKey = pub\n",
+        )
+        .unwrap();
+        let req = serde_json::to_string(&Request::Install {
+            conf: bad_conf.display().to_string(),
+        })
+        .unwrap();
+        let parsed: Response = serde_json::from_str(&handle_line(&req, &tools)).unwrap();
+        let _ = std::fs::remove_file(&bad_conf);
+        assert!(!parsed.ok);
+        assert!(parsed.error.unwrap().contains("Disallowed WireGuard config key"));
+    }
+
+    #[test]
+    fn read_bounded_line_rejects_oversized_lines() {
+        let ok_data = b"hello\n";
+        let mut cursor = std::io::Cursor::new(ok_data.as_slice());
+        let mut buf = String::new();
+        assert!(read_bounded_line(&mut cursor, &mut buf, 16).unwrap());
+        assert_eq!(buf, "hello\n");
+        assert!(!read_bounded_line(&mut cursor, &mut buf, 16).unwrap());
+
+        let oversized = vec![b'a'; 32];
+        let mut cursor = std::io::Cursor::new(oversized.as_slice());
+        let err = read_bounded_line(&mut cursor, &mut buf, 16).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
 
@@ -1051,13 +1236,17 @@ mod linux {
             }
             let tools = std::sync::Arc::clone(&tools);
             std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
                 let mut writer = match stream.try_clone() {
                     Ok(clone) => clone,
                     Err(_) => return,
                 };
                 let mut reader = BufReader::new(stream);
                 let mut line = String::new();
-                while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+                while super::read_bounded_line(&mut reader, &mut line, super::MAX_IPC_LINE_BYTES)
+                    .unwrap_or(false)
+                {
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.is_empty() {
                         line.clear();

@@ -37,12 +37,8 @@
     CopyFiles /SILENT "$INSTDIR\scirocco-cli.exe" "$LOCALAPPDATA\Scirocco\bin\scirocco.exe"
     ReadRegStr $1 HKCU "Software\Scirocco" "CliOnPath"
     ${If} $1 != "1"
-      ReadRegStr $0 HKCU "Environment" "Path"
-      ${If} $0 == ""
-        WriteRegExpandStr HKCU "Environment" "Path" "$LOCALAPPDATA\Scirocco\bin"
-      ${Else}
-        WriteRegExpandStr HKCU "Environment" "Path" "$0;$LOCALAPPDATA\Scirocco\bin"
-      ${EndIf}
+      nsExec::ExecToLog "powershell.exe -NoProfile -NonInteractive -Command $\"$$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $$true); if ($$k) { $$p = $$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); $$t = '$LOCALAPPDATA\Scirocco\bin'.TrimEnd('\'); $$parts = @($$p -split ';' | Where-Object { $$_ }); if (-not ($$parts | Where-Object { $$_.TrimEnd('\') -ieq $$t })) { $$parts += $$t; $$k.SetValue('Path', ($$parts -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString) }; $$k.Close() }$\""
+      Pop $0
       WriteRegStr HKCU "Software\Scirocco" "CliOnPath" "1"
       SendMessage ${HWND_BROADCAST} ${WM_WININICHANGE} 0 "STR:Environment" /TIMEOUT=2000
     ${EndIf}

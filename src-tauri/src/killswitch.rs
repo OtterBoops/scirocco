@@ -143,6 +143,15 @@ pub fn render_nft_ruleset(endpoints: &[EndpointTarget], allow_lan: bool, iface: 
 }
 
 pub fn set(enabled: bool, allow_endpoint: Option<&str>, allow_lan: bool) -> Result<(), String> {
+    set_with_options(enabled, allow_endpoint, allow_lan, false)
+}
+
+pub fn set_with_options(
+    enabled: bool,
+    allow_endpoint: Option<&str>,
+    allow_lan: bool,
+    require_tunnel: bool,
+) -> Result<(), String> {
     if !enabled {
         return clear();
     }
@@ -152,7 +161,21 @@ pub fn set(enabled: bool, allow_endpoint: Option<&str>, allow_lan: bool) -> Resu
         None => Vec::new(),
     };
 
-    apply_platform(&endpoints, allow_lan)
+    apply_platform(&endpoints, allow_lan, require_tunnel)
+}
+
+pub fn resolve_endpoint_ip(endpoint: &str) -> Result<String, String> {
+    let targets = parse_and_resolve_endpoint(endpoint)?;
+    let preferred = targets
+        .iter()
+        .find(|t| t.ip.is_ipv4())
+        .or_else(|| targets.first())
+        .ok_or_else(|| format!("No addresses resolved for endpoint {endpoint}"))?;
+    match (preferred.ip, preferred.port) {
+        (IpAddr::V4(v4), Some(port)) => Ok(format!("{v4}:{port}")),
+        (IpAddr::V6(v6), Some(port)) => Ok(format!("[{v6}]:{port}")),
+        (ip, None) => Ok(ip.to_string()),
+    }
 }
 
 pub fn clear() -> Result<(), String> {
@@ -164,7 +187,11 @@ pub fn is_active() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn apply_platform(endpoints: &[EndpointTarget], allow_lan: bool) -> Result<(), String> {
+fn apply_platform(
+    endpoints: &[EndpointTarget],
+    allow_lan: bool,
+    _require_tunnel: bool,
+) -> Result<(), String> {
     linux::apply(endpoints, allow_lan)
 }
 
@@ -179,8 +206,12 @@ fn is_active_platform() -> bool {
 }
 
 #[cfg(windows)]
-fn apply_platform(endpoints: &[EndpointTarget], allow_lan: bool) -> Result<(), String> {
-    win::apply(endpoints, allow_lan)
+fn apply_platform(
+    endpoints: &[EndpointTarget],
+    allow_lan: bool,
+    require_tunnel: bool,
+) -> Result<(), String> {
+    win::apply(endpoints, allow_lan, require_tunnel)
 }
 
 #[cfg(windows)]
@@ -194,7 +225,11 @@ fn is_active_platform() -> bool {
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-fn apply_platform(_endpoints: &[EndpointTarget], _allow_lan: bool) -> Result<(), String> {
+fn apply_platform(
+    _endpoints: &[EndpointTarget],
+    _allow_lan: bool,
+    _require_tunnel: bool,
+) -> Result<(), String> {
     Err("Kill switch is only supported on Windows and Linux.".into())
 }
 
@@ -215,7 +250,11 @@ mod linux {
 
     use super::{render_nft_ruleset, EndpointTarget, NFT_TABLE};
 
-    pub fn apply(endpoints: &[EndpointTarget], allow_lan: bool) -> Result<(), String> {
+    pub fn apply(
+        endpoints: &[EndpointTarget],
+        allow_lan: bool,
+        require_tunnel: bool,
+    ) -> Result<(), String> {
         let ruleset = render_nft_ruleset(endpoints, allow_lan, crate::config::TUNNEL_NAME);
         let mut child = Command::new("nft")
             .args(["-f", "-"])
@@ -450,10 +489,29 @@ mod win {
         Ok(())
     }
 
+    fn wireguard_luid_with_retry(alias: &str, require_tunnel: bool) -> Result<Option<u64>, String> {
+        if let Some(luid) = wireguard_luid(alias) {
+            return Ok(Some(luid));
+        }
+        if !require_tunnel {
+            return Ok(None);
+        }
+        for _ in 0..15 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if let Some(luid) = wireguard_luid(alias) {
+                return Ok(Some(luid));
+            }
+        }
+        Err(format!(
+            "Could not resolve WireGuard interface LUID for '{alias}' to permit tunnel traffic"
+        ))
+    }
+
     unsafe fn install_filters(
         engine: HANDLE,
         endpoints: &[EndpointTarget],
         allow_lan: bool,
+        require_tunnel: bool,
     ) -> Result<Vec<u64>, String> {
         let mut ids = Vec::new();
 
@@ -574,8 +632,9 @@ mod win {
             &mut dhcp6_cond,
         )?);
 
-        // 4. Permit traffic on the WireGuard tunnel interface if present
-        if let Some(mut luid) = wireguard_luid(crate::config::TUNNEL_NAME) {
+        // 4. Permit traffic on the WireGuard tunnel interface if present (required once tunnel is up)
+        if let Some(mut luid) = wireguard_luid_with_retry(crate::config::TUNNEL_NAME, require_tunnel)?
+        {
             let mut iface_cond = [FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_IP_LOCAL_INTERFACE,
                 matchType: FWP_MATCH_EQUAL,
@@ -752,7 +811,11 @@ mod win {
         Ok(ids)
     }
 
-    pub fn apply(endpoints: &[EndpointTarget], allow_lan: bool) -> Result<(), String> {
+    pub fn apply(
+        endpoints: &[EndpointTarget],
+        allow_lan: bool,
+        require_tunnel: bool,
+    ) -> Result<(), String> {
         let mut guard = WFP_SESSION.lock().unwrap_or_else(|e| e.into_inner());
         let freshly_opened = guard.is_none();
 
@@ -806,7 +869,7 @@ mod win {
             for id in old_ids {
                 let _ = FwpmFilterDeleteById0(engine, id);
             }
-            install_filters(engine, endpoints, allow_lan)
+            install_filters(engine, endpoints, allow_lan, require_tunnel)
         })();
 
         match result {

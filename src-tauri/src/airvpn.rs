@@ -34,6 +34,7 @@ fn ip_client() -> Option<&'static reqwest::Client> {
         return Some(client);
     }
 
+    ensure_tls_provider();
     let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
         .no_proxy()

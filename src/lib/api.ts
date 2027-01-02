@@ -28,7 +28,6 @@ export const setAutoFailover = (enabled: boolean) =>
   invoke<Settings>('set_auto_failover', { enabled })
 export const setKillSwitch = (enabled: boolean) =>
   invoke<Settings>('set_kill_switch', { enabled })
-export const setAllowLan = (enabled: boolean) => invoke<Settings>('set_allow_lan', { enabled })
 export const unlockNetwork = () => invoke<TunnelSnapshot>('unlock_network')
 export const setNotifyOnFailover = (enabled: boolean) =>
   invoke<Settings>('set_notify_on_failover', { enabled })

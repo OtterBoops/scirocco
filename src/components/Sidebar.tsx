@@ -56,18 +56,18 @@ const clamp_load = (load: number) => Math.max(0, Math.min(100, Math.round(load))
 const average_load = (servers: Server[]) =>
   servers.reduce((sum, server) => sum + server.currentload, 0) / servers.length
 
-const country_preset = (group: { code: string; name: string; servers: Server[] }): Preset => ({
+const country_preset = (group: { code: string; name: string; servers: Server[] }, port: number): Preset => ({
   id: group.code,
   label: group.name,
   region: `${group.servers.length} servers`,
-  endpoint: `${group.code}3.vpn.airdns.org:1637`,
+  endpoint: `${group.code}3.vpn.airdns.org:${port}`,
 })
 
-const server_preset = (server: Server): Preset => ({
+const server_preset = (server: Server, port: number): Preset => ({
   id: server.ip_v4_in3,
   label: server.public_name,
   region: `${server.country_name} · ${server.location}`,
-  endpoint: `${server.ip_v4_in3}:1637`,
+  endpoint: `${server.ip_v4_in3}:${port}`,
 })
 
 const file_name = (path: string | null | undefined) => {
@@ -85,6 +85,7 @@ export const Sidebar = (props: SidebarProps) => {
     selection,
     active_endpoint,
     env,
+    wg_port,
     busy,
     tab,
     search_signal,
@@ -173,9 +174,9 @@ export const Sidebar = (props: SidebarProps) => {
     const endpoints = groups
       .map((group) => group.servers[0])
       .filter((server): server is Server => server !== undefined)
-      .map((server) => server_preset(server).endpoint)
+      .map((server) => server_preset(server, wg_port).endpoint)
     if (endpoints.length > 0) on_measure_latency(endpoints)
-  }, [countries_key])
+  }, [countries_key, wg_port])
 
   const expanded_key = groups
     .filter((group) => open[group.code] ?? query.trim().length > 0)
@@ -185,9 +186,9 @@ export const Sidebar = (props: SidebarProps) => {
   useEffect(() => {
     const endpoints = groups
       .filter((group) => open[group.code] ?? query.trim().length > 0)
-      .flatMap((group) => group.servers.map((server) => server_preset(server).endpoint))
+      .flatMap((group) => group.servers.map((server) => server_preset(server, wg_port).endpoint))
     if (endpoints.length > 0) on_measure_latency(endpoints)
-  }, [expanded_key])
+  }, [expanded_key, wg_port])
 
   const preset_selection = (preset: Preset): Selection => ({
     kind: 'preset',
@@ -203,7 +204,7 @@ export const Sidebar = (props: SidebarProps) => {
     id: server.ip_v4_in3,
     label: server.public_name,
     region: `${server.country_name} · ${server.location}`,
-    endpoint: `${server.ip_v4_in3}:1637`,
+    endpoint: `${server.ip_v4_in3}:${wg_port}`,
     load: server.currentload,
   })
 
@@ -374,10 +375,10 @@ export const Sidebar = (props: SidebarProps) => {
             )}
             {groups.map((group) => {
               const is_open = open[group.code] ?? query.trim().length > 0
-              const group_target = country_preset(group)
+              const group_target = country_preset(group, wg_port)
               const group_pin = pinned_by(group_target.endpoint)
               const group_rtts = group.servers
-                .map((server) => rtt_of(server_preset(server).endpoint))
+                .map((server) => rtt_of(server_preset(server, wg_port).endpoint))
                 .filter((ms): ms is number => ms !== undefined)
               const group_rtt =
                 group_rtts.length > 0
@@ -429,7 +430,7 @@ export const Sidebar = (props: SidebarProps) => {
                   {is_open && (
                     <div class="mb-1 space-y-px">
                       {group.servers.map((server) => {
-                        const server_target = server_preset(server)
+                        const server_target = server_preset(server, wg_port)
                         const active_host = host_of(active_endpoint)
                         const active =
                           selection?.id === server.ip_v4_in3 ||

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use scirocco_lib::model::{Preset, Server, Target, AIRVPN_PUBLIC_KEY};
 use scirocco_lib::service::{self, Request};
-use scirocco_lib::{airvpn, config, latency, wireguard};
+use scirocco_lib::{airvpn, config, killswitch, latency, wireguard};
 
 #[derive(Serialize)]
 struct StatusReport {
@@ -397,6 +397,30 @@ fn tunnel_is_up() -> bool {
     .is_some()
 }
 
+fn kill_switch_is_active() -> bool {
+    service::call(&Request::KillSwitchStatus)
+        .and_then(|resp| resp.into_result())
+        .ok()
+        .and_then(|resp| resp.kill_switch_active)
+        .unwrap_or(false)
+}
+
+fn set_kill_switch(
+    enabled: bool,
+    allow_endpoint: Option<String>,
+    allow_lan: bool,
+    require_tunnel: bool,
+) -> Result<(), String> {
+    service::call(&Request::SetKillSwitch {
+        enabled,
+        allow_endpoint,
+        allow_lan,
+        require_tunnel,
+    })
+    .and_then(|resp| resp.into_result())
+    .map(|_| ())
+}
+
 fn connect_cmd(rest: &[String]) -> i32 {
     if rest.len() != 1 {
         eprintln!("connect requires a single target: <preset|country|host:port|--fastest>");
@@ -421,8 +445,11 @@ fn connect_cmd(rest: &[String]) -> i32 {
         }
     };
 
-    let presets = config::presets_default();
-    let port = config::wg_port_default();
+    let persisted = config::load_default();
+    let presets = persisted.presets.unwrap_or_else(scirocco_lib::model::presets);
+    let port = config::normalize_wg_port(persisted.wg_port);
+    let ks_enabled = persisted.kill_switch;
+    let allow_lan = persisted.allow_lan;
     let target = match resolve_target(&rest[0], &presets, port) {
         Ok(target) => target,
         Err(err) => {
@@ -431,13 +458,16 @@ fn connect_cmd(rest: &[String]) -> i32 {
         }
     };
 
+    let resolved_endpoint = killswitch::resolve_endpoint_ip(&target.endpoint)
+        .unwrap_or_else(|_| target.endpoint.clone());
+
     let routing = config::routing_config_default();
     let fingerprint = config::fingerprint(&profile, &routing);
     let conf_path = config::default_runtime_conf_path();
     let same_template =
         config::read_runtime_fingerprint(&conf_path).as_deref() == Some(fingerprint.as_str());
 
-    let conf = match config::write_runtime_default(&profile, &target.endpoint) {
+    let conf = match config::write_runtime_default(&profile, &resolved_endpoint) {
         Ok(path) => path,
         Err(err) => {
             eprintln!("{err}");
@@ -448,19 +478,49 @@ fn connect_cmd(rest: &[String]) -> i32 {
     let _ = config::save_last_target_default(Some(target.clone()));
 
     let alive = tunnel_is_up();
+    let ks_was_active = kill_switch_is_active();
+    let need_ks = ks_enabled || ks_was_active;
+    let mut ks_armed_here = false;
+
     if alive && same_template {
+        if need_ks {
+            if let Err(err) = set_kill_switch(
+                true,
+                Some(resolved_endpoint.clone()),
+                allow_lan,
+                true,
+            ) {
+                eprintln!("could not update kill switch: {err}");
+                return 1;
+            }
+            ks_armed_here = !ks_was_active;
+        }
+
         let pubkey = profile.public_key.as_deref().unwrap_or(AIRVPN_PUBLIC_KEY);
         let swapped = service::call(&Request::SetEndpoint {
             name: config::TUNNEL_NAME.to_string(),
             pubkey: pubkey.to_string(),
-            endpoint: target.endpoint.clone(),
+            endpoint: resolved_endpoint.clone(),
         })
         .and_then(|resp| resp.into_result());
 
         if swapped.is_ok() {
-            println!("connected {} ({})", target.label, target.endpoint);
+            println!("connected {} ({})", target.label, resolved_endpoint);
             return 0;
         }
+    }
+
+    if need_ks {
+        if let Err(err) = set_kill_switch(
+            true,
+            Some(resolved_endpoint.clone()),
+            allow_lan,
+            false,
+        ) {
+            eprintln!("could not arm kill switch: {err}");
+            return 1;
+        }
+        ks_armed_here = ks_armed_here || !ks_was_active;
     }
 
     if alive {
@@ -469,6 +529,9 @@ fn connect_cmd(rest: &[String]) -> i32 {
         })
         .and_then(|resp| resp.into_result())
         {
+            if ks_armed_here {
+                let _ = set_kill_switch(false, None, false, false);
+            }
             eprintln!("could not remove existing tunnel: {err}");
             return 1;
         }
@@ -479,6 +542,9 @@ fn connect_cmd(rest: &[String]) -> i32 {
     })
     .and_then(|resp| resp.into_result())
     {
+        if ks_armed_here {
+            let _ = set_kill_switch(false, None, false, false);
+        }
         eprintln!("connect failed: {err}");
         return 1;
     }
@@ -493,12 +559,33 @@ fn connect_cmd(rest: &[String]) -> i32 {
     }
 
     if !up {
+        if ks_armed_here {
+            let _ = set_kill_switch(false, None, false, false);
+        }
         eprintln!("tunnel did not come up; check WireGuard or the background service");
         return 1;
     }
 
+    if need_ks {
+        if let Err(err) = set_kill_switch(
+            true,
+            Some(resolved_endpoint.clone()),
+            allow_lan,
+            true,
+        ) {
+            let _ = service::call(&Request::Uninstall {
+                name: config::TUNNEL_NAME.to_string(),
+            });
+            if ks_armed_here {
+                let _ = set_kill_switch(false, None, false, false);
+            }
+            eprintln!("could not permit tunnel traffic in kill switch: {err}");
+            return 1;
+        }
+    }
+
     let _ = config::write_runtime_fingerprint(&conf, &fingerprint);
-    println!("connected {} ({})", target.label, target.endpoint);
+    println!("connected {} ({})", target.label, resolved_endpoint);
     0
 }
 
@@ -523,13 +610,7 @@ fn disconnect_cmd(rest: &[String]) -> i32 {
             .and_then(|resp| resp.kill_switch_active)
             .unwrap_or(false);
         if ks_active {
-            if let Err(err) = service::call(&Request::SetKillSwitch {
-                enabled: false,
-                allow_endpoint: None,
-                allow_lan: false,
-            })
-            .and_then(|resp| resp.into_result())
-            {
+            if let Err(err) = set_kill_switch(false, None, false, false) {
                 eprintln!("could not clear kill switch: {err}");
                 return 1;
             }
@@ -549,13 +630,7 @@ fn disconnect_cmd(rest: &[String]) -> i32 {
         return 1;
     }
 
-    if let Err(err) = service::call(&Request::SetKillSwitch {
-        enabled: false,
-        allow_endpoint: None,
-        allow_lan: false,
-    })
-    .and_then(|resp| resp.into_result())
-    {
+    if let Err(err) = set_kill_switch(false, None, false, false) {
         eprintln!("tunnel removed, but failed to clear kill switch: {err}");
         return 1;
     }
@@ -624,6 +699,8 @@ fn service_cmd(rest: &[String]) -> i32 {
 
 const RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/OtterBoops/scirocco/releases/latest";
+// Matches plugins.updater.pubkey in src-tauri/tauri.conf.json
+const UPDATER_PUBKEY_BASE64: &str = "RWTSQyj8VwOjVI3d/whwpiKpxCcNktv5xsdU0DQWr2aht63c2ekUYAfl";
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
@@ -713,6 +790,25 @@ fn pick_release_asset(assets: &[GithubAsset], windows: bool) -> Option<&GithubAs
     }
 }
 
+fn pick_signature_asset<'a>(
+    assets: &'a [GithubAsset],
+    target: &GithubAsset,
+) -> Option<&'a GithubAsset> {
+    let expected = format!("{}.sig", target.name);
+    assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&expected))
+}
+
+fn verify_minisign_signature(pubkey_b64: &str, data: &[u8], sig_text: &str) -> Result<(), String> {
+    let pk = minisign_verify::PublicKey::from_base64(pubkey_b64)
+        .map_err(|e| format!("invalid embedded updater public key: {e}"))?;
+    let sig = minisign_verify::Signature::decode(sig_text.trim())
+        .map_err(|e| format!("invalid release signature format: {e}"))?;
+    pk.verify(data, &sig, false)
+        .map_err(|e| format!("release signature verification failed: {e}"))
+}
+
 async fn fetch_latest_release() -> Result<GithubRelease, String> {
     airvpn::ensure_tls_provider();
     let client = reqwest::Client::builder()
@@ -744,7 +840,7 @@ async fn fetch_latest_release() -> Result<GithubRelease, String> {
         .map_err(|e| format!("could not parse GitHub release metadata: {e}"))
 }
 
-async fn download_release_asset(asset: &GithubAsset, dest: &PathBuf) -> Result<(), String> {
+async fn download_release_bytes(asset: &GithubAsset) -> Result<Vec<u8>, String> {
     airvpn::ensure_tls_provider();
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(300))
@@ -765,24 +861,31 @@ async fn download_release_asset(asset: &GithubAsset, dest: &PathBuf) -> Result<(
         ));
     }
 
-    let bytes = response
+    response
         .bytes()
         .await
-        .map_err(|e| format!("could not read downloaded installer: {e}"))?;
+        .map(|b| b.to_vec())
+        .map_err(|e| format!("could not read downloaded asset {}: {e}", asset.name))
+}
 
-    std::fs::write(dest, &bytes)
-        .map_err(|e| format!("could not write {}: {e}", dest.display()))
+fn is_gui_process_path(path: &str) -> bool {
+    let lower = path.trim().replace('/', "\\").to_ascii_lowercase();
+    lower.ends_with("\\scirocco.exe") && !lower.ends_with("\\bin\\scirocco.exe")
 }
 
 #[cfg(windows)]
 fn gui_is_running() -> bool {
-    Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq Scirocco.exe", "/NH"])
+    let self_pid = std::process::id();
+    let script = format!(
+        "Get-Process -Name scirocco -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {self_pid} }} | ForEach-Object {{ $_.Path }}"
+    );
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .output()
         .map(|out| {
             String::from_utf8_lossy(&out.stdout)
-                .to_ascii_lowercase()
-                .contains("scirocco.exe")
+                .lines()
+                .any(is_gui_process_path)
         })
         .unwrap_or(false)
 }
@@ -883,10 +986,57 @@ fn upgrade(rest: &[String]) -> i32 {
         return 0;
     }
 
-    let dest = std::env::temp_dir().join(&asset.name);
+    let Some(sig_asset) = pick_signature_asset(&release.assets, asset) else {
+        eprintln!(
+            "release {} is missing signature asset {}.sig; refusing unverified update",
+            release.tag_name, asset.name
+        );
+        return 1;
+    };
+
+    let updates_dir = config::app_local_data_dir().join("updates");
+    if let Err(err) = std::fs::create_dir_all(&updates_dir) {
+        eprintln!("could not create updates directory {}: {err}", updates_dir.display());
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&updates_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let file_name = std::path::Path::new(&asset.name)
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("scirocco-update"));
+    let dest = updates_dir.join(file_name);
+
     println!("downloading {} ({})...", asset.name, release.tag_name);
-    if let Err(err) = runtime.block_on(download_release_asset(asset, &dest)) {
+    let payload = match runtime.block_on(download_release_bytes(asset)) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let sig_bytes = match runtime.block_on(download_release_bytes(sig_asset)) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("{err}");
+            return 1;
+        }
+    };
+    let sig_text = match String::from_utf8(sig_bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("release signature is not valid UTF-8: {err}");
+            return 1;
+        }
+    };
+    if let Err(err) = verify_minisign_signature(UPDATER_PUBKEY_BASE64, &payload, &sig_text) {
         eprintln!("{err}");
+        return 1;
+    }
+    if let Err(err) = std::fs::write(&dest, &payload) {
+        eprintln!("could not write {}: {err}", dest.display());
         return 1;
     }
 
@@ -1130,5 +1280,29 @@ mod tests {
             pick_release_asset(&assets, false).unwrap().name,
             "Scirocco_0.2.0_amd64.AppImage"
         );
+        let win_asset = pick_release_asset(&assets, true).unwrap();
+        assert_eq!(
+            pick_signature_asset(&assets, win_asset).unwrap().name,
+            "Scirocco_0.2.0_x64-setup.exe.sig"
+        );
+        let linux_asset = pick_release_asset(&assets, false).unwrap();
+        assert!(pick_signature_asset(&assets, linux_asset).is_none());
+    }
+
+    #[test]
+    fn minisign_verification_rejects_bad_signatures_and_validates_embedded_key() {
+        assert!(minisign_verify::PublicKey::from_base64(UPDATER_PUBKEY_BASE64).is_ok());
+        assert!(verify_minisign_signature(UPDATER_PUBKEY_BASE64, b"payload", "not-a-sig").is_err());
+        let bogus_sig = "untrusted comment: test\nRWTSQyj8VwOjVI3dAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\ntrusted comment: test\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        assert!(verify_minisign_signature(UPDATER_PUBKEY_BASE64, b"payload", bogus_sig).is_err());
+    }
+
+    #[test]
+    fn gui_process_path_excludes_cli_binary() {
+        assert!(is_gui_process_path(r"C:\Users\Otter\AppData\Local\Scirocco\Scirocco.exe"));
+        assert!(is_gui_process_path(r"C:\Program Files\Scirocco\Scirocco.exe"));
+        assert!(!is_gui_process_path(r"C:\Users\Otter\AppData\Local\Scirocco\bin\scirocco.exe"));
+        assert!(!is_gui_process_path(r"C:\Users\Otter\AppData\Local\Scirocco\bin\Scirocco.exe"));
+        assert!(!is_gui_process_path(""));
     }
 }

@@ -98,6 +98,9 @@ jobs:
           $msi = Join-Path $env:RUNNER_TEMP "wireguard-amd64.msi"
           $out = Join-Path $env:RUNNER_TEMP "wg-extract"
           Invoke-WebRequest -Uri "https://download.wireguard.com/windows-client/wireguard-amd64-0.5.3.msi" -OutFile $msi
+          $expectedHash = "76FCEC042C5989C5B816CD32EAED1E5B1C3B998A4B1C9ECA55F299E3314EF7E4"
+          $actualHash = (Get-FileHash -Path $msi -Algorithm SHA256).Hash
+          if ($actualHash -ne $expectedHash) { throw "WireGuard MSI SHA-256 mismatch: expected $expectedHash, got $actualHash" }
           Start-Process msiexec.exe -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$out`"" -Wait -NoNewWindow
           New-Item -ItemType Directory -Force -Path "src-tauri/resources" | Out-Null
           $wgExe = Get-ChildItem -Path $out -Recurse -Filter "wireguard.exe" | Select-Object -First 1
@@ -118,8 +121,14 @@ jobs:
             echo "has_key=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build app and bundles (unsigned fallback)
-        if: steps.signing.outputs.has_key != 'true'
+      - name: Require signing key for tag releases
+        if: steps.signing.outputs.has_key != 'true' && github.event_name == 'push'
+        run: |
+          echo "TAURI_SIGNING_PRIVATE_KEY is required for tagged releases to avoid publishing empty or unsigned drafts." >&2
+          exit 1
+
+      - name: Build app and bundles (unsigned dispatch dry-run)
+        if: steps.signing.outputs.has_key != 'true' && github.event_name != 'push'
         env:
           RUSTFLAGS: ${{ matrix.platform == 'ubuntu-22.04' && '-C link-arg=-fuse-ld=mold' || '' }}
         run: npm run tauri build -- --bundles ${{ matrix.bundles }}

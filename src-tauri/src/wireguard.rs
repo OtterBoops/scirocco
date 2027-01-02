@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -198,7 +201,8 @@ fn stage_conf(conf: &Path, target: &Path) -> Result<(), String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "scirocco.conf".into());
-    let tmp = parent.join(format!(".{name}.tmp.{}", std::process::id()));
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
@@ -241,6 +245,103 @@ pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn create_system_only_dir(dir: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{GetLastError, LocalFree, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let mut size = 0u32;
+    // Protected DACL: full access for SYSTEM and Builtin Administrators only.
+    let sddl: Vec<u16> = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut descriptor,
+            &mut size,
+        )
+    };
+    if converted == 0 {
+        return Err("Could not build security descriptor for staged config directory".into());
+    }
+
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor,
+        bInheritHandle: 0,
+    };
+    let wide_dir: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let ok = unsafe { CreateDirectoryW(wide_dir.as_ptr(), &attrs) };
+    let err = unsafe { GetLastError() };
+    unsafe {
+        LocalFree(descriptor);
+    }
+
+    if ok == 0 && err != ERROR_ALREADY_EXISTS {
+        return Err(format!(
+            "Could not create staged config directory {} (Win32 error {err})",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn stage_conf_windows(conf: &Path, target: &Path) -> Result<(), String> {
+    let body = std::fs::read_to_string(conf)
+        .map_err(|e| format!("Could not read runtime config {}: {e}", conf.display()))?;
+    validate_conf_text(&body)?;
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| "Staged config path has no parent directory".to_string())?;
+    create_system_only_dir(parent)?;
+
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("{}.conf", crate::config::TUNNEL_NAME));
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+
+    if let Err(err) = std::fs::write(&tmp, body.as_bytes()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not stage the runtime config: {err}"));
+    }
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("Could not replace {}: {err}", target.display()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn staged_conf_path_windows() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("Scirocco")
+        .join("runtime")
+        .join(format!("{}.conf", crate::config::TUNNEL_NAME))
+}
+
+#[cfg(windows)]
 pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
     let exe = tools.wireguard.as_deref().ok_or_else(|| {
         "wireguard.exe was not found in resources/ or Program Files\\WireGuard.".to_string()
@@ -250,7 +351,10 @@ pub fn install(tools: &Tools, conf: &Path) -> Result<(), String> {
         return Err(format!("Runtime config missing at {}", conf.display()));
     }
 
-    run(exe, &["/installtunnelservice", &conf.display().to_string()])
+    let staged = staged_conf_path_windows();
+    stage_conf_windows(conf, &staged)?;
+
+    run(exe, &["/installtunnelservice", &staged.display().to_string()])
         .map(|_| ())
         .map_err(|e| format!("Could not install the tunnel service: {e}"))
 }

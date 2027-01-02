@@ -81,12 +81,17 @@ export const App = () => {
 
   useEffect(() => {
     let alive = true
+    let in_flight = false
     const tick = async () => {
+      if (in_flight) return
+      in_flight = true
       try {
         const next = await api.snapshot()
         if (alive) set_snapshot(next)
       } catch {
         return
+      } finally {
+        in_flight = false
       }
     }
     void tick()
@@ -250,13 +255,14 @@ export const App = () => {
           null,
         )
 
+    const wg_port = settings?.wg_port ?? 1637
     if (pick) {
       await run_connect({
         kind: 'server',
         id: pick.ip_v4_in3,
         label: pick.public_name,
         region: `${pick.country_name} · ${pick.location}`,
-        endpoint: `${pick.ip_v4_in3}:1637`,
+        endpoint: `${pick.ip_v4_in3}:${wg_port}`,
         load: pick.currentload,
       })
       return
@@ -499,6 +505,8 @@ export const App = () => {
     }
   }
 
+  const wg_port = settings?.wg_port ?? 1637
+
   const candidates = useMemo(() => {
     const seen = new Set<string>()
     for (const preset of settings?.presets ?? []) seen.add(preset.endpoint)
@@ -511,10 +519,10 @@ export const App = () => {
         leaders.set(server.country_code, server)
       }
     }
-    for (const server of leaders.values()) seen.add(`${server.ip_v4_in3}:1637`)
+    for (const server of leaders.values()) seen.add(`${server.ip_v4_in3}:${wg_port}`)
 
     return [...seen].slice(0, 48)
-  }, [servers, settings?.presets])
+  }, [servers, settings?.presets, wg_port])
 
   const candidate_key = candidates.join('|')
 
@@ -536,7 +544,7 @@ export const App = () => {
     const ranked = healthy
       .map((server) => ({
         server,
-        rtt: latency[`${server.ip_v4_in3}:1637`] ?? by_host.get(server.ip_v4_in3.toLowerCase()),
+        rtt: latency[`${server.ip_v4_in3}:${wg_port}`] ?? by_host.get(server.ip_v4_in3.toLowerCase()),
       }))
       .filter((entry): entry is { server: Server; rtt: number } => entry.rtt !== undefined)
       .sort((a, b) => a.rtt - b.rtt)
@@ -548,7 +556,7 @@ export const App = () => {
       null,
     )
     return by_load === null ? null : { server: by_load, rtt: null }
-  }, [servers, latency])
+  }, [servers, latency, wg_port])
 
   const active = selection ?? null
   const endpoint = snapshot.endpoint ?? active?.endpoint ?? null
@@ -582,6 +590,7 @@ export const App = () => {
             selection={active}
             active_endpoint={endpoint}
             env={env}
+            wg_port={wg_port}
             busy={busy}
             tab={tab}
             search_signal={search_signal}

@@ -113,18 +113,23 @@ pub fn pick_candidate<'a>(
         .min_by_key(|s| s.currentload)
 }
 
+pub struct TickInput<'a> {
+    pub connected_elapsed: Duration,
+    pub connected_at_epoch: Option<u64>,
+    pub stats: Option<&'a PeerStats>,
+    pub handshake_age_secs: Option<u64>,
+    pub current_endpoint: &'a str,
+}
+
 pub fn evaluate_tick<'a>(
-    connected_elapsed: Duration,
-    stats: Option<&PeerStats>,
-    handshake_age_secs: Option<u64>,
-    current_endpoint: &str,
+    input: &TickInput<'_>,
     servers: &'a [Server],
     state: &mut WatchdogState,
     now: Instant,
 ) -> Option<(&'a Server, FailoverReason)> {
     state.prune_cooldowns(now);
 
-    if connected_elapsed < GRACE_PERIOD {
+    if input.connected_elapsed < GRACE_PERIOD {
         state.high_load_ticks = 0;
         return None;
     }
@@ -136,17 +141,22 @@ pub fn evaluate_tick<'a>(
         return None;
     }
 
-    let current_host = host_of(current_endpoint)?;
-    let country = resolve_country(current_endpoint, servers)?;
+    let current_host = host_of(input.current_endpoint)?;
+    let country = resolve_country(input.current_endpoint, servers)?;
 
-    if let Some(peer_stats) = stats {
-        if peer_stats.handshake_epoch.is_none() {
+    if let Some(peer_stats) = input.stats {
+        let effective_handshake = peer_stats.handshake_epoch.filter(|&epoch| {
+            input
+                .connected_at_epoch
+                .map_or(true, |connected_at| epoch >= connected_at)
+        });
+        if effective_handshake.is_none() {
             state.high_load_ticks = 0;
             let candidate = pick_candidate(&current_host, &country, servers, &state.failed_hosts, now)?;
             return Some((candidate, FailoverReason::NeverHandshaked));
         }
 
-        if handshake_age_secs.is_some_and(|age| age >= STALE_HANDSHAKE_SECS) {
+        if input.handshake_age_secs.is_some_and(|age| age >= STALE_HANDSHAKE_SECS) {
             state.high_load_ticks = 0;
             let candidate = pick_candidate(&current_host, &country, servers, &state.failed_hosts, now)?;
             return Some((candidate, FailoverReason::StaleHandshake));
@@ -190,7 +200,7 @@ pub fn spawn(app: AppHandle) {
                 continue;
             }
 
-            let (gen_before, state_str, endpoint, connected_at) = {
+            let (gen_before, state_str, endpoint, connected_at, connected_at_epoch) = {
                 let state = app.state::<ClientState>();
                 let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
                 (
@@ -198,6 +208,7 @@ pub fn spawn(app: AppHandle) {
                     rt.state.clone(),
                     rt.endpoint.clone(),
                     rt.connected_at,
+                    rt.connected_at_epoch,
                 )
             };
 
@@ -245,7 +256,7 @@ pub fn spawn(app: AppHandle) {
                 .map(|at| at.elapsed() >= SERVER_CACHE_MAX_AGE)
                 .unwrap_or(true);
 
-            if handshake_healthy && cache_stale {
+            if (handshake_healthy && cache_stale) || servers.is_empty() {
                 if let Ok(fresh) = airvpn::fetch_servers().await {
                     app.state::<ClientState>().set_cached_servers(fresh.clone());
                     servers = fresh;
@@ -257,10 +268,13 @@ pub fn spawn(app: AppHandle) {
             }
 
             let decision = evaluate_tick(
-                connected_elapsed,
-                Some(&stats),
-                handshake_age,
-                &endpoint,
+                &TickInput {
+                    connected_elapsed,
+                    connected_at_epoch,
+                    stats: Some(&stats),
+                    handshake_age_secs: handshake_age,
+                    current_endpoint: &endpoint,
+                },
                 &servers,
                 &mut wd,
                 now,
@@ -368,10 +382,13 @@ mod tests {
             tx_bytes: 0,
         };
         let decision = evaluate_tick(
-            Duration::from_secs(29),
-            Some(&stale),
-            None,
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(29),
+                connected_at_epoch: None,
+                stats: Some(&stale),
+                handshake_age_secs: None,
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers,
             &mut wd,
             now,
@@ -397,10 +414,13 @@ mod tests {
             tx_bytes: 100,
         };
         let (candidate, reason) = evaluate_tick(
-            Duration::from_secs(120),
-            Some(&stats),
-            Some(STALE_HANDSHAKE_SECS),
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(120),
+                connected_at_epoch: None,
+                stats: Some(&stats),
+                handshake_age_secs: Some(STALE_HANDSHAKE_SECS),
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers,
             &mut wd,
             now,
@@ -425,10 +445,13 @@ mod tests {
             tx_bytes: 0,
         };
         let (candidate, reason) = evaluate_tick(
-            GRACE_PERIOD,
-            Some(&stats),
-            None,
-            "1.1.1.1:443",
+            &TickInput {
+                connected_elapsed: GRACE_PERIOD,
+                connected_at_epoch: None,
+                stats: Some(&stats),
+                handshake_age_secs: None,
+                current_endpoint: "1.1.1.1:443",
+            },
             &servers,
             &mut wd,
             now,
@@ -454,10 +477,13 @@ mod tests {
         };
 
         assert!(evaluate_tick(
-            Duration::from_secs(120),
-            Some(&healthy),
-            Some(10),
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(120),
+                connected_at_epoch: None,
+                stats: Some(&healthy),
+                handshake_age_secs: Some(10),
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers,
             &mut wd,
             now,
@@ -467,10 +493,13 @@ mod tests {
 
         // Delta is only 13 (< 15), so still no failover
         assert!(evaluate_tick(
-            Duration::from_secs(135),
-            Some(&healthy),
-            Some(10),
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(135),
+                connected_at_epoch: None,
+                stats: Some(&healthy),
+                handshake_age_secs: Some(10),
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers,
             &mut wd,
             now,
@@ -484,10 +513,13 @@ mod tests {
             server("2.2.2.2", "B", "ch", 73, "ok"),
         ];
         let (candidate, reason) = evaluate_tick(
-            Duration::from_secs(150),
-            Some(&healthy),
-            Some(10),
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(150),
+                connected_at_epoch: None,
+                stats: Some(&healthy),
+                handshake_age_secs: Some(10),
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers_with_relief,
             &mut wd,
             now,
@@ -523,10 +555,13 @@ mod tests {
             tx_bytes: 0,
         };
         let (candidate, _) = evaluate_tick(
-            Duration::from_secs(60),
-            Some(&stale),
-            None,
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(60),
+                connected_at_epoch: None,
+                stats: Some(&stale),
+                handshake_age_secs: None,
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers,
             &mut wd,
             now,
@@ -536,15 +571,50 @@ mod tests {
 
         wd.last_failover = Some(now);
         assert!(evaluate_tick(
-            Duration::from_secs(60),
-            Some(&stale),
-            None,
-            "1.1.1.1:1637",
+            &TickInput {
+                connected_elapsed: Duration::from_secs(60),
+                connected_at_epoch: None,
+                stats: Some(&stale),
+                handshake_age_secs: None,
+                current_endpoint: "1.1.1.1:1637",
+            },
             &servers,
             &mut wd,
             now + Duration::from_secs(30),
         )
         .is_none());
+    }
+
+    #[test]
+    fn warm_swap_ignores_previous_peer_handshake_epoch() {
+        let now = Instant::now();
+        let servers = vec![
+            server("1.1.1.1", "A", "ch", 10, "ok"),
+            server("2.2.2.2", "B", "ch", 20, "ok"),
+        ];
+        let mut wd = WatchdogState::default();
+        // Handshake epoch is from before the swap (connected_at_epoch = 1_700_000_100)
+        let old_peer_handshake = PeerStats {
+            endpoint: Some("1.1.1.1:1637".into()),
+            handshake_epoch: Some(1_700_000_050),
+            rx_bytes: 100,
+            tx_bytes: 100,
+        };
+        let (candidate, reason) = evaluate_tick(
+            &TickInput {
+                connected_elapsed: GRACE_PERIOD,
+                connected_at_epoch: Some(1_700_000_100),
+                stats: Some(&old_peer_handshake),
+                handshake_age_secs: Some(80),
+                current_endpoint: "1.1.1.1:1637",
+            },
+            &servers,
+            &mut wd,
+            now,
+        )
+        .expect("stale handshake from pre-swap peer should trigger NeverHandshaked");
+        assert_eq!(candidate.ip_v4_in3, "2.2.2.2");
+        assert_eq!(reason, FailoverReason::NeverHandshaked);
     }
 
     #[test]

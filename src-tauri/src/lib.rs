@@ -35,6 +35,7 @@ struct Runtime {
     target: Option<Target>,
     template: Option<String>,
     connected_at: Option<Instant>,
+    connected_at_epoch: Option<u64>,
     generation: u64,
     kill_switch_active: bool,
 }
@@ -133,6 +134,13 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub(crate) fn record_event(
     app: &AppHandle,
     kind: &str,
@@ -208,18 +216,25 @@ fn set_kill_switch_via(
     enabled: bool,
     allow_endpoint: Option<String>,
     allow_lan: bool,
+    require_tunnel: bool,
 ) -> Result<(), String> {
     if service::ping() {
         return service::call(&service::Request::SetKillSwitch {
             enabled,
             allow_endpoint,
             allow_lan,
+            require_tunnel,
         })?
         .into_result()
         .map(|_| ());
     }
     if wireguard::is_elevated() {
-        return killswitch::set(enabled, allow_endpoint.as_deref(), allow_lan);
+        return killswitch::set_with_options(
+            enabled,
+            allow_endpoint.as_deref(),
+            allow_lan,
+            require_tunnel,
+        );
     }
     Err(NO_BACKEND.into())
 }
@@ -305,6 +320,14 @@ pub(crate) async fn connect_inner_locked(
         Ok(value) => value,
         Err(err) => return fail(app, err),
     };
+    let resolved_endpoint = {
+        let ep = endpoint.clone();
+        tauri::async_runtime::spawn_blocking(move || killswitch::resolve_endpoint_ip(&ep))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_else(|| endpoint.clone())
+    };
 
     let profile = match config::profile(app) {
         Some(profile) if profile.ready() => profile,
@@ -345,7 +368,7 @@ pub(crate) async fn connect_inner_locked(
     }
     emit(app, &state.snapshot());
 
-    let conf = match config::write_runtime(app, &profile, &endpoint, &routing) {
+    let conf = match config::write_runtime(app, &profile, &resolved_endpoint, &routing) {
         Ok(path) => path,
         Err(err) => return fail(app, err),
     };
@@ -368,9 +391,9 @@ pub(crate) async fn connect_inner_locked(
     if alive && same_template {
         if let Some(pubkey) = peer_key {
             if ks_enabled {
-                let ks_endpoint = endpoint.clone();
+                let ks_endpoint = resolved_endpoint.clone();
                 let ks_res = tauri::async_runtime::spawn_blocking(move || {
-                    set_kill_switch_via(true, Some(ks_endpoint), allow_lan)
+                    set_kill_switch_via(true, Some(ks_endpoint), allow_lan, true)
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
@@ -382,7 +405,7 @@ pub(crate) async fn connect_inner_locked(
             }
 
             let swap_worker = app.clone();
-            let swap_endpoint = endpoint.clone();
+            let swap_endpoint = resolved_endpoint.clone();
             let swapped = tauri::async_runtime::spawn_blocking(move || {
                 set_endpoint_via(&tools(&swap_worker), &pubkey, &swap_endpoint)
             })
@@ -394,13 +417,15 @@ pub(crate) async fn connect_inner_locked(
                 state.update(|rt| {
                     rt.state = "connected".into();
                     rt.error = None;
+                    rt.endpoint = Some(resolved_endpoint.clone());
                     rt.template = Some(fingerprint.clone());
                     rt.connected_at = Some(Instant::now());
+                    rt.connected_at_epoch = Some(now_secs());
                 });
                 record_event(
                     app,
                     "connect",
-                    format!("Switched to {label} ({region}) via {endpoint}"),
+                    format!("Switched to {label} ({region}) via {resolved_endpoint}"),
                 );
                 let snapshot = state.snapshot();
                 emit(app, &snapshot);
@@ -411,9 +436,9 @@ pub(crate) async fn connect_inner_locked(
     }
 
     if ks_enabled {
-        let ks_endpoint = endpoint.clone();
+        let ks_endpoint = resolved_endpoint.clone();
         let ks_res = tauri::async_runtime::spawn_blocking(move || {
-            set_kill_switch_via(true, Some(ks_endpoint), allow_lan)
+            set_kill_switch_via(true, Some(ks_endpoint), allow_lan, false)
         })
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
@@ -439,7 +464,7 @@ pub(crate) async fn connect_inner_locked(
     if let Err(err) = installed {
         if ks_armed_here {
             let active = tauri::async_runtime::spawn_blocking(|| {
-                let _ = set_kill_switch_via(false, None, false);
+                let _ = set_kill_switch_via(false, None, false, false);
                 kill_switch_active_via()
             })
             .await
@@ -466,7 +491,7 @@ pub(crate) async fn connect_inner_locked(
     if !up {
         if ks_armed_here {
             let active = tauri::async_runtime::spawn_blocking(|| {
-                let _ = set_kill_switch_via(false, None, false);
+                let _ = set_kill_switch_via(false, None, false, false);
                 kill_switch_active_via()
             })
             .await
@@ -481,13 +506,24 @@ pub(crate) async fn connect_inner_locked(
     }
 
     if ks_enabled {
-        let ks_endpoint = endpoint.clone();
+        let ks_endpoint = resolved_endpoint.clone();
         let ks_res = tauri::async_runtime::spawn_blocking(move || {
-            set_kill_switch_via(true, Some(ks_endpoint), allow_lan)
+            set_kill_switch_via(true, Some(ks_endpoint), allow_lan, true)
         })
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
         if let Err(err) = ks_res {
+            let cleanup_worker = app.clone();
+            let active = tauri::async_runtime::spawn_blocking(move || {
+                let _ = uninstall_tunnel(&tools(&cleanup_worker), config::TUNNEL_NAME);
+                if ks_armed_here {
+                    let _ = set_kill_switch_via(false, None, false, false);
+                }
+                kill_switch_active_via()
+            })
+            .await
+            .unwrap_or(false);
+            state.update(|rt| rt.kill_switch_active = active);
             return fail(app, err);
         }
         state.update(|rt| rt.kill_switch_active = true);
@@ -497,13 +533,15 @@ pub(crate) async fn connect_inner_locked(
     state.update(|rt| {
         rt.state = "connected".into();
         rt.error = None;
+        rt.endpoint = Some(resolved_endpoint.clone());
         rt.template = Some(fingerprint);
         rt.connected_at = Some(Instant::now());
+        rt.connected_at_epoch = Some(now_secs());
     });
     record_event(
         app,
         "connect",
-        format!("Connected to {label} ({region}) via {endpoint}"),
+        format!("Connected to {label} ({region}) via {resolved_endpoint}"),
     );
     let snapshot = state.snapshot();
     emit(app, &snapshot);
@@ -519,6 +557,7 @@ fn fail_state(state: &ClientState, message: String) -> (TunnelSnapshot, TunnelEv
         rt.error = Some(message);
         rt.public_ip = None;
         rt.connected_at = None;
+        rt.connected_at_epoch = None;
     });
     (state.snapshot(), event)
 }
@@ -553,7 +592,7 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
     match removed {
         Ok(()) => {
             let unlocked = tauri::async_runtime::spawn_blocking(|| {
-                let _ = set_kill_switch_via(false, None, false);
+                let _ = set_kill_switch_via(false, None, false, false);
                 kill_switch_active_via()
             })
             .await
@@ -566,6 +605,7 @@ async fn disconnect_inner(app: AppHandle) -> TunnelSnapshot {
                 rt.server_label = None;
                 rt.location = None;
                 rt.connected_at = None;
+                rt.connected_at_epoch = None;
                 rt.kill_switch_active = unlocked;
             });
             let msg = match prev_label {
@@ -667,8 +707,9 @@ fn get_settings(app: AppHandle) -> Settings {
 #[tauri::command]
 async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
     let saved = config::save_wg_port(&app, port)?;
+    let state = app.state::<ClientState>();
+    let _transition = state.transition.lock().await;
     let active = {
-        let state = app.state::<ClientState>();
         let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if rt.state == "connected" {
             match (rt.endpoint.clone(), rt.server_label.clone(), rt.location.clone()) {
@@ -682,10 +723,16 @@ async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
     if let Some((endpoint, label, region)) = active {
         if let Ok(next_endpoint) = config::with_port(&endpoint, saved) {
             if next_endpoint != endpoint {
-                let _ = connect_inner(app.clone(), next_endpoint, label, region).await;
+                let snapshot = connect_inner_locked(&app, next_endpoint, label, region).await;
+                if snapshot.state == "error" {
+                    return Err(snapshot
+                        .error
+                        .unwrap_or_else(|| "Could not reconnect on the new port.".into()));
+                }
             }
         }
     }
+    drop(_transition);
     Ok(get_settings(app))
 }
 
@@ -697,11 +744,12 @@ fn set_auto_failover(app: AppHandle, enabled: bool) -> Result<Settings, String> 
 
 #[tauri::command]
 async fn set_kill_switch(app: AppHandle, enabled: bool) -> Result<Settings, String> {
+    let state = app.state::<ClientState>();
+    let _transition = state.transition.lock().await;
     config::save_kill_switch(&app, enabled)?;
     let allow_lan = config::allow_lan(&app);
 
     let (is_connected, endpoint, ks_active) = {
-        let state = app.state::<ClientState>();
         let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         (
             rt.state == "connected",
@@ -712,7 +760,7 @@ async fn set_kill_switch(app: AppHandle, enabled: bool) -> Result<Settings, Stri
 
     if enabled && is_connected {
         let res = tauri::async_runtime::spawn_blocking(move || {
-            set_kill_switch_via(true, endpoint, allow_lan)
+            set_kill_switch_via(true, endpoint, allow_lan, true)
         })
         .await
         .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
@@ -720,45 +768,22 @@ async fn set_kill_switch(app: AppHandle, enabled: bool) -> Result<Settings, Stri
             let _ = config::save_kill_switch(&app, false);
             return Err(err);
         }
-        let state = app.state::<ClientState>();
         state.update(|rt| rt.kill_switch_active = true);
         emit(&app, &state.snapshot());
     } else if !enabled && ks_active {
-        let res = tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false))
-            .await
-            .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
+        let res =
+            tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false, false))
+                .await
+                .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
         if let Err(err) = res {
             let _ = config::save_kill_switch(&app, true);
             return Err(err);
         }
-        let state = app.state::<ClientState>();
         state.update(|rt| rt.kill_switch_active = false);
         emit(&app, &state.snapshot());
     }
 
-    Ok(get_settings(app))
-}
-
-#[tauri::command]
-async fn set_allow_lan(app: AppHandle, enabled: bool) -> Result<Settings, String> {
-    let previous = config::allow_lan(&app);
-    config::save_allow_lan(&app, enabled)?;
-    let (ks_active, endpoint) = {
-        let state = app.state::<ClientState>();
-        let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-        (rt.kill_switch_active, rt.endpoint.clone())
-    };
-    if ks_active {
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            set_kill_switch_via(true, endpoint, enabled)
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
-        if let Err(err) = res {
-            let _ = config::save_allow_lan(&app, previous);
-            return Err(err);
-        }
-    }
+    drop(_transition);
     Ok(get_settings(app))
 }
 
@@ -770,6 +795,8 @@ async fn set_routing_config(
     dns_override: Option<String>,
     mtu_override: Option<u32>,
 ) -> Result<Settings, String> {
+    let state = app.state::<ClientState>();
+    let _transition = state.transition.lock().await;
     let previous = config::routing_config(&app);
     let saved = config::save_routing_config(
         &app,
@@ -782,7 +809,6 @@ async fn set_routing_config(
     )?;
     if saved != previous {
         let (active, ks_active, ks_endpoint) = {
-            let state = app.state::<ClientState>();
             let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
             let active = if rt.state == "connected" {
                 match (rt.endpoint.clone(), rt.server_label.clone()) {
@@ -797,11 +823,16 @@ async fn set_routing_config(
             (active, rt.kill_switch_active, rt.endpoint.clone())
         };
         if let Some((endpoint, label, region)) = active {
-            let _ = connect_inner(app.clone(), endpoint, label, region).await;
+            let snapshot = connect_inner_locked(&app, endpoint, label, region).await;
+            if snapshot.state == "error" {
+                return Err(snapshot
+                    .error
+                    .unwrap_or_else(|| "Could not reconnect with updated routing.".into()));
+            }
         } else if ks_active && saved.allow_lan != previous.allow_lan {
             let next_lan = saved.allow_lan;
             let res = tauri::async_runtime::spawn_blocking(move || {
-                set_kill_switch_via(true, ks_endpoint, next_lan)
+                set_kill_switch_via(true, ks_endpoint, next_lan, false)
             })
             .await
             .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
@@ -811,6 +842,7 @@ async fn set_routing_config(
             }
         }
     }
+    drop(_transition);
     Ok(get_settings(app))
 }
 
@@ -820,9 +852,10 @@ async fn unlock_network(app: AppHandle) -> Result<TunnelSnapshot, String> {
     let _transition = state.transition.lock().await;
     let generation = state.next_generation();
 
-    let res = tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false))
-        .await
-        .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
+    let res =
+        tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false, false))
+            .await
+            .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
     res?;
 
     state.update(|rt| {
@@ -1145,6 +1178,7 @@ fn reconcile_live_stats(
             rt.state = "connected".into();
             rt.error = None;
             rt.connected_at = Some(Instant::now());
+            rt.connected_at_epoch = Some(now_secs());
             if let Some(live) = stats.endpoint.as_deref() {
                 rt.endpoint = Some(live.to_string());
                 if let Some((label, location)) =
@@ -1238,6 +1272,7 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
                     rt.state = "disconnected".into();
                     rt.public_ip = None;
                     rt.connected_at = None;
+                    rt.connected_at_epoch = None;
                     dropped_label = rt.server_label.clone();
                     transitioned = Some(rt.generation);
                 }
@@ -1283,8 +1318,9 @@ pub(crate) async fn quit_inner(app: AppHandle) {
     if active {
         let _ = disconnect_inner(app.clone()).await;
     } else {
-        let _ = tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false))
-            .await;
+        let _ =
+            tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false, false))
+                .await;
     }
     app.exit(0);
 }
@@ -1295,6 +1331,7 @@ async fn quit_app(app: AppHandle) {
 }
 
 pub fn run() {
+    airvpn::ensure_tls_provider();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
@@ -1325,7 +1362,6 @@ pub fn run() {
             set_wg_port,
             set_auto_failover,
             set_kill_switch,
-            set_allow_lan,
             set_routing_config,
             unlock_network,
             set_notify_on_failover,

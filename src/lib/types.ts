@@ -111,6 +111,7 @@ export interface SidebarProps {
   selection: Selection | null
   active_endpoint: string | null
   env: EnvInfo | null
+  wg_port: number
   busy: boolean
   tab: Tab
   search_signal: number
