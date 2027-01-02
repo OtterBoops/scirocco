@@ -996,11 +996,19 @@ pub fn render_conf(
     let public_key = profile
         .public_key
         .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
         .unwrap_or(crate::model::AIRVPN_PUBLIC_KEY);
     let dns = routing
         .dns_override
         .as_deref()
-        .or(profile.dns.as_deref())
+        .or_else(|| {
+            profile
+                .dns
+                .as_deref()
+                .map(str::trim)
+                .filter(|dns| !dns.is_empty())
+        })
         .unwrap_or(crate::model::AIRVPN_DNS);
     let mtu = routing
         .mtu_override
@@ -1170,6 +1178,38 @@ mod tests {
         assert!(conf.contains("AllowedIPs = 0.0.0.0/0, ::/0"));
         assert!(conf.contains("PersistentKeepalive = 15"));
         assert!(!conf.contains("PresharedKey"));
+    }
+
+    #[test]
+    fn falls_back_to_airvpn_defaults_for_blank_public_key_and_dns() {
+        for blank in ["", "   \t  "] {
+            let profile = WgProfile {
+                private_key: "private".into(),
+                address: "10.0.0.2/32".into(),
+                public_key: Some(blank.into()),
+                dns: Some(blank.into()),
+                ..Default::default()
+            };
+            let conf =
+                render_conf(&profile, "1.2.3.4:1637", &RoutingConfig::default()).expect("render");
+
+            assert!(conf.contains(&format!("PublicKey = {}", crate::model::AIRVPN_PUBLIC_KEY)));
+            assert!(conf.contains(&format!("DNS = {}", crate::model::AIRVPN_DNS)));
+            crate::wireguard::validate_conf_text(&conf).expect("valid conf");
+        }
+
+        let padded = WgProfile {
+            private_key: "private".into(),
+            address: "10.0.0.2/32".into(),
+            public_key: Some("  custom-key  ".into()),
+            dns: Some("  1.1.1.1  ".into()),
+            ..Default::default()
+        };
+        let conf =
+            render_conf(&padded, "1.2.3.4:1637", &RoutingConfig::default()).expect("render");
+        assert!(conf.contains("PublicKey = custom-key"));
+        assert!(conf.contains("DNS = 1.1.1.1"));
+        crate::wireguard::validate_conf_text(&conf).expect("valid conf");
     }
 
     #[test]
