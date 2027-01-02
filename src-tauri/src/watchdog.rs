@@ -52,12 +52,17 @@ impl WatchdogState {
 
 pub fn host_of(endpoint: &str) -> Option<String> {
     let trimmed = endpoint.trim();
-    let host = trimmed
-        .rsplit_once(':')
-        .map(|(host, _)| host)
-        .unwrap_or(trimmed)
-        .trim()
-        .to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw_host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split_once(']').map(|(h, _)| h).unwrap_or(rest)
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.split_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let host = raw_host.trim().to_ascii_lowercase();
     (!host.is_empty()).then_some(host)
 }
 
@@ -615,6 +620,37 @@ mod tests {
         .expect("stale handshake from pre-swap peer should trigger NeverHandshaked");
         assert_eq!(candidate.ip_v4_in3, "2.2.2.2");
         assert_eq!(reason, FailoverReason::NeverHandshaked);
+    }
+
+    #[test]
+    fn host_of_handles_ipv6_and_standard_endpoints() {
+        assert_eq!(
+            host_of("185.156.175.66:1637").as_deref(),
+            Some("185.156.175.66")
+        );
+        assert_eq!(
+            host_of("DE3.vpn.airdns.org:47107").as_deref(),
+            Some("de3.vpn.airdns.org")
+        );
+        assert_eq!(
+            host_of("de3.vpn.airdns.org").as_deref(),
+            Some("de3.vpn.airdns.org")
+        );
+        assert_eq!(
+            host_of("[2001:db8::1]:1637").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(host_of("[2001:DB8::1]").as_deref(), Some("2001:db8::1"));
+        assert_eq!(
+            host_of(" [ 2001:db8::1 ]:1637 ").as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(host_of("2001:db8::1").as_deref(), Some("2001:db8::1"));
+        assert_eq!(host_of("::1").as_deref(), Some("::1"));
+        assert_eq!(host_of("[]:1637"), None);
+        assert_eq!(host_of("[   ]"), None);
+        assert_eq!(host_of(":1637"), None);
+        assert_eq!(host_of("   "), None);
     }
 
     #[test]
