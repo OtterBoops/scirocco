@@ -1110,14 +1110,18 @@ fn write_runtime_conf(path: &Path, body: &str) -> Result<(), String> {
 
 pub fn validate_endpoint(endpoint: &str) -> Result<String, String> {
     let value = endpoint.trim();
+    check_no_control_chars("Endpoint", value)?;
     let (host, port) = value
         .rsplit_once(':')
         .ok_or_else(|| "Endpoint must look like host:port".to_string())?;
     if host.is_empty() || host.contains(char::is_whitespace) {
         return Err("Endpoint host is empty".into());
     }
-    if port.parse::<u16>().is_err() {
-        return Err("Endpoint port is not a number".into());
+    let port_num = port
+        .parse::<u16>()
+        .map_err(|_| "Endpoint port is not a number".to_string())?;
+    if port_num == 0 {
+        return Err("Endpoint port must be between 1 and 65535".into());
     }
     Ok(value.to_string())
 }
@@ -1189,6 +1193,9 @@ mod tests {
         assert!(validate_endpoint("no-port").is_err());
         assert!(validate_endpoint(":1637").is_err());
         assert!(validate_endpoint("host:notaport").is_err());
+        assert!(validate_endpoint("1.2.3.4:0").is_err());
+        assert!(validate_endpoint("1.2.3.4\x07:1637").is_err());
+        assert!(validate_endpoint("1.2.3.4\n:1637").is_err());
     }
 
     #[test]
