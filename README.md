@@ -49,6 +49,8 @@ scirocco status --json
 scirocco disconnect
 ```
 
+`connect` and `disconnect` follow the saved kill switch and LAN bypass settings (arming/updating on connect and clearing on disconnect or rollback). `update` downloads the matching GitHub release and its `.sig` file, verifies the minisign signature against the embedded updater public key before installing, and relaunches the GUI on Windows if it was running.
+
 ## Architecture and elevation model
 
 Installing a WireGuard tunnel and managing firewall rules require elevated privileges, so the unprivileged GUI and CLI talk to `scirocco-service` over local IPC:
@@ -65,14 +67,15 @@ Scirocco GUI / CLI (unprivileged)
 - **Windows:** The named pipe DACL grants `Authenticated Users` generic read/write for zero-prompt interactive desktop use.
 - **Linux:** `/run/scirocco/service.sock` is `0600`, owned by the installing user (`PKEXEC_UID` / `SUDO_UID` recorded in `/etc/scirocco/allowed-uid`), and enforced via `SO_PEERCRED` on every connection. Before staging `/etc/wireguard/scirocco.conf` atomically at `0600`, `wireguard::validate_conf_text` rejects `PreUp`/`PostUp`/`PreDown`/`PostDown`/`SaveConfig`, unknown keys/sections, and control characters.
 - **Fallback:** If the service is not running and the app is already elevated, it drives WireGuard directly. Otherwise, Settings offers one-click service installation.
-- **Protocol:** One JSON object per line (`ping`, `install`, `uninstall`, `show`, `set_endpoint`, `set_kill_switch`, `kill_switch_status`), replying with `{"ok":true}` or `{"ok":false,"error":"..."}` plus `stats` on `show` and `kill_switch_active` on `kill_switch_status`.
-- **Service flags:** `scirocco-service` supports `--install`, `--uninstall`, `--start`, `--stop`, `--restart`, `--ping`, `--unlock` (clears kill switch rules), and `--console` (Windows foreground mode).
+- **Protocol:** One JSON object per line (capped at 64 KiB: `ping`, `install`, `uninstall`, `show`, `set_endpoint`, `set_kill_switch`, `kill_switch_status`), replying with `{"ok":true}` or `{"ok":false,"error":"..."}` plus `stats` on `show` and `kill_switch_active` on `kill_switch_status`. `install` validates configs with `wireguard::validate_conf_text` on both platforms, and tunnel operations only accept the `scirocco` tunnel name.
+- **Service flags:** `scirocco-service` supports `--install`, `--uninstall`, `--start`, `--stop`, `--restart`, `--ping`, `--unlock` (clears kill switch rules; routes over the named pipe on Windows when the service is running, falling back to direct cleanup when stopped), and `--console` (Windows foreground mode).
 
 ## Development
 
 ```sh
 npm install
 npm run build        # typecheck + bundle the frontend
+npm test             # Node unit tests for frontend helpers
 npm run tauri dev    # frontend dev server + desktop shell
 cargo test --manifest-path src-tauri/Cargo.toml
 ```
@@ -99,6 +102,7 @@ src/                       Preact + Tailwind v4 UI
   app.tsx                  app state, polling, shortcuts, tray event wiring
   components/              Rail, Sidebar, StatusPanel, TemplatePicker, ThroughputChart, CountryFlag, LoadBar, Brand
   lib/                     Tauri invoke wrappers, lookup helpers, SVG flags, shared types
+tests/                     Node unit tests for frontend helpers
 src-tauri/src/
   lib.rs                   Tauri commands, connection state machine, tray dispatch
   model.rs                 shared data models and AirVPN defaults
