@@ -49,7 +49,7 @@ scirocco status --json
 scirocco disconnect
 ```
 
-`connect` and `disconnect` follow the saved kill switch and LAN bypass settings (arming/updating on connect and clearing on disconnect or rollback). `update` downloads the matching GitHub release and its `.sig` file, verifies the minisign signature against the embedded updater public key before installing, and relaunches the GUI on Windows if it was running.
+`connect` and `disconnect` follow the saved kill switch and LAN bypass settings (arming/updating on connect and clearing on disconnect or rollback). `update` downloads the matching GitHub release and its `.sig` file and verifies the minisign signature against the embedded updater public key; on Windows it then runs the installer silently and relaunches the GUI if it was running, while on Linux it saves the file under `$XDG_DATA_HOME/space.ottr.scirocco/updates/` (default `~/.local/share/space.ottr.scirocco/updates/`), marks `.AppImage` downloads executable (`0755`), and prints the path for manual installation.
 
 ## Architecture and elevation model
 
