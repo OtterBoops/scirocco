@@ -793,9 +793,61 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+fn parse_prerelease(raw: &str) -> Option<Vec<&str>> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let without_build = clean.split('+').next()?;
+    let (_, pre) = without_build.split_once('-')?;
+    if pre.is_empty() {
+        return None;
+    }
+    Some(pre.split('.').collect())
+}
+
+fn compare_prerelease(a: Option<&[&str]>, b: Option<&[&str]>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(a_ids), Some(b_ids)) => {
+            for (a_id, b_id) in a_ids.iter().zip(b_ids.iter()) {
+                if a_id == b_id {
+                    continue;
+                }
+                let a_num = !a_id.is_empty() && a_id.bytes().all(|byte| byte.is_ascii_digit());
+                let b_num = !b_id.is_empty() && b_id.bytes().all(|byte| byte.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => {
+                        let a_trim = a_id.trim_start_matches('0');
+                        let b_trim = b_id.trim_start_matches('0');
+                        a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a_id.cmp(b_id),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a_ids.len().cmp(&b_ids.len())
+        }
+    }
+}
+
 fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (parse_semver(current), parse_semver(candidate)) {
-        (Some(cur), Some(next)) => next > cur,
+        (Some(cur), Some(next)) => match next.cmp(&cur) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                let cur_pre = parse_prerelease(current);
+                let next_pre = parse_prerelease(candidate);
+                compare_prerelease(next_pre.as_deref(), cur_pre.as_deref())
+                    == std::cmp::Ordering::Greater
+            }
+        },
         _ => candidate.trim().trim_start_matches(['v', 'V']) != current.trim(),
     }
 }
@@ -1284,6 +1336,14 @@ mod tests {
         assert!(is_newer_version("0.2.0", "v0.10.0"));
         assert!(!is_newer_version("0.1.0", "v0.1.0"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
+        assert!(is_newer_version("0.1.0-rc.1", "v0.1.0"));
+        assert!(!is_newer_version("0.1.0", "v0.1.0-rc.1"));
+        assert!(is_newer_version("0.1.0-alpha.1", "v0.1.0-beta.1"));
+        assert!(!is_newer_version("0.1.0-beta.1", "v0.1.0-alpha.1"));
+        assert!(is_newer_version("0.1.0-alpha.2", "v0.1.0-alpha.10"));
+        assert!(is_newer_version("0.1.0-alpha.1", "v0.1.0-alpha.beta"));
+        assert!(is_newer_version("0.1.0-alpha", "v0.1.0-alpha.1"));
+        assert!(!is_newer_version("0.1.0-rc.1+build.1", "v0.1.0-rc.1+build.2"));
     }
 
     #[test]
