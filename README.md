@@ -25,7 +25,7 @@ Download the latest release bundle from [GitHub Releases](https://github.com/Ott
 You need an AirVPN account and a WireGuard configuration export (or your `PrivateKey` and assigned tunnel address):
 
 1. Open **Settings** and import an AirVPN `.conf` file, fetch your keys once with an AirVPN API key (`airvpn.org/apisettings`), or paste your WireGuard keys directly.
-2. On first run, Scirocco also checks `%USERPROFILE%\Downloads\AirVPN_All-servers_UDP-1637-Entry3.conf` to migrate legacy setups.
+2. On first run, Scirocco also checks `%USERPROFILE%\Downloads\AirVPN_All-servers_UDP-1637-Entry3.conf` (Windows) or `$HOME/Downloads/AirVPN_All-servers_UDP-1637-Entry3.conf` (Linux) to migrate legacy setups.
 3. Credentials are stored in `settings.json` inside the OS app config directory (`0600` on Unix) and rendered into the runtime `scirocco.conf` when connecting. Raw keys are never sent back to the UI or logged.
 
 ## CLI
