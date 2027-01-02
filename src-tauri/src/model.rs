@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,7 +94,30 @@ impl WgProfile {
     }
 
     pub fn ready(&self) -> bool {
-        self.has_private_key() && self.address.contains('/')
+        let address = self.address.trim();
+        self.has_private_key()
+            && !address.is_empty()
+            && address.split(',').all(|part| is_valid_cidr(part.trim()))
+    }
+}
+
+fn is_valid_cidr(entry: &str) -> bool {
+    let Some((ip_str, prefix_str)) = entry.split_once('/') else {
+        return false;
+    };
+    let Ok(addr) = ip_str.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let prefix_str = prefix_str.trim();
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    match addr {
+        IpAddr::V4(_) => prefix <= 32,
+        IpAddr::V6(_) => prefix <= 128,
     }
 }
 

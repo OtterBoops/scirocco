@@ -1622,6 +1622,34 @@ mod tests {
         profile.private_key = "key".into();
         profile.address = "10.0.0.2".into();
         assert!(!profile.ready());
+
+        for invalid in [
+            "",
+            "   ",
+            "/",
+            " / ",
+            "10.0.0.2/",
+            "/32",
+            "10.0.0.2/33",
+            "10.0.0.2/+32",
+            "10.0.0.2/32/24",
+            "10.0.0.2/32, ",
+            "fd7d::2/129",
+            "10.0.0.2/32, not-an-ip/24",
+        ] {
+            profile.address = invalid.into();
+            assert!(!profile.ready(), "expected address {invalid:?} to be invalid");
+        }
+
+        for valid in [
+            "10.0.0.2/32",
+            " 10.0.0.2/32 ",
+            "fd7d:76ee:e68f:a993::2/128",
+            "10.128.0.2/32, fd7d:76ee:e68f:a993::2/128",
+        ] {
+            profile.address = valid.into();
+            assert!(profile.ready(), "expected address {valid:?} to be valid");
+        }
     }
 
     #[test]
