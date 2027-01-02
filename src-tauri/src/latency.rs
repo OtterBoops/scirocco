@@ -10,18 +10,51 @@ const MAX_ENDPOINTS: usize = 128;
 
 fn split(endpoint: &str) -> Option<(String, u16)> {
     let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (host, rest) = after_open.split_once(']')?;
+        let host = host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = if rest.is_empty() {
+            DEFAULT_PORT
+        } else {
+            let port_str = rest.strip_prefix(':')?;
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            port
+        };
+        return Some((host.to_string(), port));
+    }
+
+    if trimmed.contains('[') || trimmed.contains(']') {
+        return None;
+    }
+
+    if trimmed.matches(':').count() > 1 {
+        return Some((trimmed.to_string(), DEFAULT_PORT));
+    }
+
     match trimmed.rsplit_once(':') {
         Some((host, port)) => {
             let port = port.parse::<u16>().ok()?;
-            let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+            if port == 0 {
+                return None;
+            }
+            let host = host.trim();
             if host.is_empty() {
                 None
             } else {
                 Some((host.to_string(), port))
             }
         }
-        None if !trimmed.is_empty() => Some((trimmed.to_string(), DEFAULT_PORT)),
-        None => None,
+        None => Some((trimmed.to_string(), DEFAULT_PORT)),
     }
 }
 
@@ -163,7 +196,19 @@ mod tests {
         assert_eq!(split("ch3.vpn.airdns.org:1637"), Some(("ch3.vpn.airdns.org".into(), 1637)));
         assert_eq!(split("1.2.3.4"), Some(("1.2.3.4".into(), DEFAULT_PORT)));
         assert_eq!(split("[::1]:443"), Some(("::1".into(), 443)));
+        assert_eq!(split("[::1]"), Some(("::1".into(), DEFAULT_PORT)));
+        assert_eq!(split("::1"), Some(("::1".into(), DEFAULT_PORT)));
+        assert_eq!(split("2001:db8::1"), Some(("2001:db8::1".into(), DEFAULT_PORT)));
+        assert_eq!(split("[2001:db8::1]:443"), Some(("2001:db8::1".into(), 443)));
         assert_eq!(split(""), None);
+        assert_eq!(split("   "), None);
+        assert_eq!(split(":1637"), None);
+        assert_eq!(split("[]:1637"), None);
+        assert_eq!(split("[1.2.3.4:1637"), None);
+        assert_eq!(split("1.2.3.4]:1637"), None);
+        assert_eq!(split("[::1]extra"), None);
+        assert_eq!(split("1.2.3.4:0"), None);
+        assert_eq!(split("[::1]:0"), None);
         assert_eq!(split("host:notaport"), None);
     }
 
