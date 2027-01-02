@@ -83,8 +83,9 @@ cargo test --manifest-path src-tauri/Cargo.toml
 Building installers and sidecars:
 
 ```sh
-cd src-tauri && cargo build   # debug binaries under src-tauri/target/debug/
-npm run tauri build           # NSIS (Windows) or AppImage/deb (Linux) under src-tauri/target/release/bundle/
+cd src-tauri && cargo build                    # debug binaries under src-tauri/target/debug/
+npm run tauri build                            # NSIS (Windows, default target in tauri.conf.json)
+npm run tauri build -- --bundles appimage,deb  # AppImage/deb (Linux) under src-tauri/target/release/bundle/
 ```
 
 `tauri build` runs `npm run build:bundle`, which compiles `scirocco-service` and `scirocco-cli` and stages them as Tauri sidecars (`src-tauri/binaries/*-<triple>`). `build.rs` creates placeholder sidecars so plain `cargo build` and `cargo test` work without running the staging script first.
