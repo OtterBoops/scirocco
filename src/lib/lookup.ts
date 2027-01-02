@@ -2,8 +2,19 @@ import type { Server } from './types'
 
 export const host_of = (endpoint: string | null) => {
   if (!endpoint) return null
-  const idx = endpoint.lastIndexOf(':')
-  const raw = idx >= 0 ? endpoint.slice(0, idx) : endpoint
+  const trimmed = endpoint.trim()
+  if (!trimmed) return null
+
+  let raw: string
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']')
+    raw = close > 0 ? trimmed.slice(1, close) : trimmed
+  } else {
+    const first = trimmed.indexOf(':')
+    const last = trimmed.lastIndexOf(':')
+    raw = first >= 0 && first === last ? trimmed.slice(0, last) : trimmed
+  }
+
   const host = raw.trim().toLowerCase()
   return host.length > 0 ? host : null
 }

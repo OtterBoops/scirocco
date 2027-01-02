@@ -64,6 +64,17 @@ test('host_of extracts normalized host and handles edge cases', () => {
   assert.equal(host_of(null), null)
 })
 
+test('host_of handles bracketed and bare IPv6 endpoints', () => {
+  assert.equal(host_of('[2001:db8::1]:1637'), '2001:db8::1')
+  assert.equal(host_of('  [2001:DB8::1]:51820  '), '2001:db8::1')
+  assert.equal(host_of('[2001:db8::1]'), '2001:db8::1')
+  assert.equal(host_of('2001:db8::1'), '2001:db8::1')
+  assert.equal(host_of('[::1]:1637'), '::1')
+  assert.equal(host_of('::1'), '::1')
+  assert.equal(host_of('[]:1637'), null)
+  assert.equal(host_of('[   ]'), null)
+})
+
 test('server_for_endpoint matches by IPv4 host regardless of port or case', () => {
   const hit = server_for_endpoint('185.156.175.66:47107', SERVERS)
   assert.equal(hit?.public_name, 'Ain')
