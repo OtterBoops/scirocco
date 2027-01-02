@@ -1194,15 +1194,15 @@ mod tests {
     #[test]
     fn with_port_replaces_trailing_port() {
         assert_eq!(
-            with_port("ch3.vpn.airdns.org:1637", 443).expect("rewrite"),
-            "ch3.vpn.airdns.org:443"
+            with_port("ch3.vpn.airdns.org:1637", 47107).expect("rewrite"),
+            "ch3.vpn.airdns.org:47107"
         );
         assert_eq!(
             with_port(" 198.44.159.133:1637 ", 51820).expect("rewrite"),
             "198.44.159.133:51820"
         );
-        assert!(with_port("no-port", 443).is_err());
-        assert!(with_port(":1637", 443).is_err());
+        assert!(with_port("no-port", 47107).is_err());
+        assert!(with_port(":1637", 47107).is_err());
     }
 
     #[test]
@@ -1824,13 +1824,13 @@ mod tests {
         let written = write_runtime_to(
             &runtime_path,
             &loaded,
-            "198.54.129.54:443",
+            "198.54.129.54:47107",
             &RoutingConfig::default(),
         )
         .expect("write runtime");
         assert_eq!(written, runtime_path);
         let body = std::fs::read_to_string(&runtime_path).expect("read runtime");
-        assert!(body.contains("Endpoint = 198.54.129.54:443"));
+        assert!(body.contains("Endpoint = 198.54.129.54:47107"));
         assert!(body.contains("PrivateKey = test-private"));
 
         let fp = fingerprint(&loaded, &RoutingConfig::default());

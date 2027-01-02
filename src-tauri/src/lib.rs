@@ -704,11 +704,7 @@ fn get_settings(app: AppHandle) -> Settings {
     }
 }
 
-#[tauri::command]
-async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
-    let saved = config::save_wg_port(&app, port)?;
-    let state = app.state::<ClientState>();
-    let _transition = state.transition.lock().await;
+fn port_change_target(state: &ClientState, saved_port: u16) -> Option<(String, String, String)> {
     let active = {
         let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
         if rt.state == "connected" {
@@ -720,16 +716,22 @@ async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
             None
         }
     };
-    if let Some((endpoint, label, region)) = active {
-        if let Ok(next_endpoint) = config::with_port(&endpoint, saved) {
-            if next_endpoint != endpoint {
-                let snapshot = connect_inner_locked(&app, next_endpoint, label, region).await;
-                if snapshot.state == "error" {
-                    return Err(snapshot
-                        .error
-                        .unwrap_or_else(|| "Could not reconnect on the new port.".into()));
-                }
-            }
+    let (endpoint, label, region) = active?;
+    let next_endpoint = config::with_port(&endpoint, saved_port).ok()?;
+    (next_endpoint != endpoint).then_some((next_endpoint, label, region))
+}
+
+#[tauri::command]
+async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
+    let saved = config::save_wg_port(&app, port)?;
+    let state = app.state::<ClientState>();
+    let _transition = state.transition.lock().await;
+    if let Some((next_endpoint, label, region)) = port_change_target(&state, saved) {
+        let snapshot = connect_inner_locked(&app, next_endpoint, label, region).await;
+        if snapshot.state == "error" {
+            return Err(snapshot
+                .error
+                .unwrap_or_else(|| "Could not reconnect on the new port.".into()));
         }
     }
     drop(_transition);
@@ -740,6 +742,23 @@ async fn set_wg_port(app: AppHandle, port: u16) -> Result<Settings, String> {
 fn set_auto_failover(app: AppHandle, enabled: bool) -> Result<Settings, String> {
     config::save_auto_failover(&app, enabled)?;
     Ok(get_settings(app))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillSwitchAction {
+    Arm,
+    Disarm,
+    Noop,
+}
+
+fn kill_switch_plan(enabled: bool, is_connected: bool, ks_active: bool) -> KillSwitchAction {
+    if enabled && is_connected {
+        KillSwitchAction::Arm
+    } else if !enabled && ks_active {
+        KillSwitchAction::Disarm
+    } else {
+        KillSwitchAction::Noop
+    }
 }
 
 #[tauri::command]
@@ -758,33 +777,79 @@ async fn set_kill_switch(app: AppHandle, enabled: bool) -> Result<Settings, Stri
         )
     };
 
-    if enabled && is_connected {
-        let res = tauri::async_runtime::spawn_blocking(move || {
-            set_kill_switch_via(true, endpoint, allow_lan, true)
-        })
-        .await
-        .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
-        if let Err(err) = res {
-            let _ = config::save_kill_switch(&app, false);
-            return Err(err);
+    match kill_switch_plan(enabled, is_connected, ks_active) {
+        KillSwitchAction::Arm => {
+            let res = tauri::async_runtime::spawn_blocking(move || {
+                set_kill_switch_via(true, endpoint, allow_lan, true)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
+            if let Err(err) = res {
+                let _ = config::save_kill_switch(&app, false);
+                return Err(err);
+            }
+            state.update(|rt| rt.kill_switch_active = true);
+            emit(&app, &state.snapshot());
         }
-        state.update(|rt| rt.kill_switch_active = true);
-        emit(&app, &state.snapshot());
-    } else if !enabled && ks_active {
-        let res =
-            tauri::async_runtime::spawn_blocking(|| set_kill_switch_via(false, None, false, false))
-                .await
-                .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
-        if let Err(err) = res {
-            let _ = config::save_kill_switch(&app, true);
-            return Err(err);
+        KillSwitchAction::Disarm => {
+            let res = tauri::async_runtime::spawn_blocking(|| {
+                set_kill_switch_via(false, None, false, false)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
+            if let Err(err) = res {
+                let _ = config::save_kill_switch(&app, true);
+                return Err(err);
+            }
+            state.update(|rt| rt.kill_switch_active = false);
+            emit(&app, &state.snapshot());
         }
-        state.update(|rt| rt.kill_switch_active = false);
-        emit(&app, &state.snapshot());
+        KillSwitchAction::Noop => {}
     }
 
     drop(_transition);
     Ok(get_settings(app))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RoutingChangeAction {
+    Reconnect {
+        endpoint: String,
+        label: String,
+        region: String,
+    },
+    UpdateKillSwitch {
+        endpoint: Option<String>,
+        allow_lan: bool,
+    },
+    Noop,
+}
+
+fn routing_change_plan(
+    previous: &config::RoutingConfig,
+    saved: &config::RoutingConfig,
+    state: &ClientState,
+) -> RoutingChangeAction {
+    if saved == previous {
+        return RoutingChangeAction::Noop;
+    }
+    let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
+    if rt.state == "connected" {
+        if let (Some(endpoint), Some(label)) = (rt.endpoint.clone(), rt.server_label.clone()) {
+            return RoutingChangeAction::Reconnect {
+                endpoint,
+                label,
+                region: rt.location.clone().unwrap_or_default(),
+            };
+        }
+    }
+    if rt.kill_switch_active && saved.allow_lan != previous.allow_lan {
+        return RoutingChangeAction::UpdateKillSwitch {
+            endpoint: rt.endpoint.clone(),
+            allow_lan: saved.allow_lan,
+        };
+    }
+    RoutingChangeAction::Noop
 }
 
 #[tauri::command]
@@ -807,32 +872,25 @@ async fn set_routing_config(
             mtu_override,
         },
     )?;
-    if saved != previous {
-        let (active, ks_active, ks_endpoint) = {
-            let rt = state.runtime.lock().unwrap_or_else(|e| e.into_inner());
-            let active = if rt.state == "connected" {
-                match (rt.endpoint.clone(), rt.server_label.clone()) {
-                    (Some(endpoint), Some(label)) => {
-                        Some((endpoint, label, rt.location.clone().unwrap_or_default()))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            (active, rt.kill_switch_active, rt.endpoint.clone())
-        };
-        if let Some((endpoint, label, region)) = active {
+    match routing_change_plan(&previous, &saved, &state) {
+        RoutingChangeAction::Reconnect {
+            endpoint,
+            label,
+            region,
+        } => {
             let snapshot = connect_inner_locked(&app, endpoint, label, region).await;
             if snapshot.state == "error" {
                 return Err(snapshot
                     .error
                     .unwrap_or_else(|| "Could not reconnect with updated routing.".into()));
             }
-        } else if ks_active && saved.allow_lan != previous.allow_lan {
-            let next_lan = saved.allow_lan;
+        }
+        RoutingChangeAction::UpdateKillSwitch {
+            endpoint,
+            allow_lan: next_lan,
+        } => {
             let res = tauri::async_runtime::spawn_blocking(move || {
-                set_kill_switch_via(true, ks_endpoint, next_lan, false)
+                set_kill_switch_via(true, endpoint, next_lan, false)
             })
             .await
             .unwrap_or_else(|e| Err(format!("Kill switch worker failed: {e}")));
@@ -841,6 +899,7 @@ async fn set_routing_config(
                 return Err(err);
             }
         }
+        RoutingChangeAction::Noop => {}
     }
     drop(_transition);
     Ok(get_settings(app))
@@ -898,20 +957,22 @@ async fn import_from_api_key(
     Ok(get_settings(app))
 }
 
-#[tauri::command]
-fn save_wg_credentials(
-    app: AppHandle,
+fn apply_wg_credentials(
+    existing: Option<model::WgProfile>,
     private_key: Option<String>,
     preshared_key: Option<String>,
     address: String,
-) -> Result<Settings, String> {
+) -> Result<model::WgProfile, String> {
     let address = address.trim().to_string();
     if address.is_empty() || !address.contains('/') {
         return Err("The assigned address must include a prefix length, e.g. 10.0.0.2/32".into());
     }
 
-    let mut profile = config::profile(&app).unwrap_or_default();
-    if let Some(key) = private_key.map(|value| value.trim().to_string()).filter(|k| !k.is_empty()) {
+    let mut profile = existing.unwrap_or_default();
+    if let Some(key) = private_key
+        .map(|value| value.trim().to_string())
+        .filter(|k| !k.is_empty())
+    {
         profile.private_key = key;
     }
     if let Some(raw) = preshared_key {
@@ -928,6 +989,17 @@ fn save_wg_credentials(
         return Err("A PrivateKey is required before Scirocco can connect.".into());
     }
 
+    Ok(profile)
+}
+
+#[tauri::command]
+fn save_wg_credentials(
+    app: AppHandle,
+    private_key: Option<String>,
+    preshared_key: Option<String>,
+    address: String,
+) -> Result<Settings, String> {
+    let profile = apply_wg_credentials(config::profile(&app), private_key, preshared_key, address)?;
     config::save_profile(&app, profile)?;
     Ok(get_settings(app))
 }
@@ -1079,16 +1151,20 @@ fn set_zoom(app: AppHandle, window: tauri::WebviewWindow, factor: f64) -> Result
     config::save_zoom(&app, clamped)
 }
 
+fn service_action_flag(action: &str) -> Result<(&'static str, bool), String> {
+    match action {
+        "install" => Ok(("--install", true)),
+        "uninstall" => Ok(("--uninstall", false)),
+        "start" => Ok(("--start", true)),
+        "stop" => Ok(("--stop", false)),
+        "restart" => Ok(("--restart", true)),
+        other => Err(format!("unknown service action: {other}")),
+    }
+}
+
 #[tauri::command]
 async fn control_service(app: AppHandle, action: String) -> Result<EnvInfo, String> {
-    let flag = match action.as_str() {
-        "install" => "--install",
-        "uninstall" => "--uninstall",
-        "start" => "--start",
-        "stop" => "--stop",
-        "restart" => "--restart",
-        other => return Err(format!("unknown service action: {other}")),
-    };
+    let (flag, expect_running) = service_action_flag(&action)?;
 
     let dir = std::env::current_exe()
         .ok()
@@ -1097,7 +1173,6 @@ async fn control_service(app: AppHandle, action: String) -> Result<EnvInfo, Stri
 
     service::elevate(&dir, flag)?;
 
-    let expect_running = !matches!(action.as_str(), "stop" | "uninstall");
     for _ in 0..40 {
         if service::ping() == expect_running {
             break;
@@ -1200,6 +1275,26 @@ fn reconcile_live_stats(
     transitioned
 }
 
+fn reconcile_tunnel_drop(
+    state: &ClientState,
+    gen_before: u64,
+    ks_active: bool,
+) -> Option<(u64, Option<String>)> {
+    let mut dropped = None;
+    state.update(|rt| {
+        rt.kill_switch_active = ks_active;
+        if rt.generation == gen_before && rt.state == "connected" {
+            rt.generation = rt.generation.wrapping_add(1);
+            rt.state = "disconnected".into();
+            rt.public_ip = None;
+            rt.connected_at = None;
+            rt.connected_at_epoch = None;
+            dropped = Some((rt.generation, rt.server_label.clone()));
+        }
+    });
+    dropped
+}
+
 #[tauri::command]
 async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
     let state = app.state::<ClientState>();
@@ -1263,22 +1358,9 @@ async fn get_snapshot(app: AppHandle) -> TunnelSnapshot {
             snapshot
         }
         Err(_) => {
-            let mut transitioned = None;
-            let mut dropped_label = None;
-            state.update(|rt| {
-                rt.kill_switch_active = ks_active;
-                if rt.generation == gen_before && rt.state == "connected" {
-                    rt.generation = rt.generation.wrapping_add(1);
-                    rt.state = "disconnected".into();
-                    rt.public_ip = None;
-                    rt.connected_at = None;
-                    rt.connected_at_epoch = None;
-                    dropped_label = rt.server_label.clone();
-                    transitioned = Some(rt.generation);
-                }
-            });
+            let dropped = reconcile_tunnel_drop(&state, gen_before, ks_active);
             let snapshot = state.snapshot();
-            if let Some(generation) = transitioned {
+            if let Some((generation, dropped_label)) = dropped {
                 let msg = match dropped_label {
                     Some(name) => format!("Tunnel dropped unexpectedly (was {name})"),
                     None => "Tunnel dropped unexpectedly".into(),
@@ -1553,7 +1635,7 @@ mod tests {
         // External swap updates endpoint, metadata, and clears stale public IP
         state.update(|rt| rt.public_ip = Some("185.156.175.66".into()));
         let swapped = PeerStats {
-            endpoint: Some("198.54.129.54:443".into()),
+            endpoint: Some("198.54.129.54:47107".into()),
             handshake_epoch: Some(1_700_000_050),
             rx_bytes: 300,
             tx_bytes: 400,
@@ -1562,9 +1644,365 @@ mod tests {
             .expect("should reconcile external swap");
         assert_eq!(gen2, 2);
         let snap2 = state.snapshot();
-        assert_eq!(snap2.endpoint.as_deref(), Some("198.54.129.54:443"));
+        assert_eq!(snap2.endpoint.as_deref(), Some("198.54.129.54:47107"));
         assert_eq!(snap2.server_label.as_deref(), Some("Albali"));
         assert_eq!(snap2.location.as_deref(), Some("United States · Los Angeles"));
         assert!(snap2.public_ip.is_none());
+    }
+
+    #[test]
+    fn resolve_endpoint_meta_checks_servers_presets_then_last_target() {
+        let servers = vec![Server {
+            public_name: "Ain".into(),
+            country_name: "Switzerland".into(),
+            country_code: "ch".into(),
+            location: "Zurich".into(),
+            ip_v4_in3: "185.156.175.66".into(),
+            health: "ok".into(),
+            ..Default::default()
+        }];
+        let presets = vec![
+            Preset {
+                id: "ch".into(),
+                label: "Switzerland".into(),
+                region: "Zurich".into(),
+                endpoint: "ch3.vpn.airdns.org:1637".into(),
+            },
+            Preset {
+                id: "bare".into(),
+                label: "Bare Preset".into(),
+                region: String::new(),
+                endpoint: "nl3.vpn.airdns.org:51820".into(),
+            },
+        ];
+        let last = Target {
+            endpoint: "10.20.30.40:47107".into(),
+            label: "Custom Node".into(),
+            region: "Home".into(),
+        };
+
+        assert_eq!(
+            resolve_endpoint_meta("185.156.175.66:51820", &servers, &presets, Some(&last)),
+            Some(("Ain".into(), Some("Switzerland · Zurich".into())))
+        );
+        assert_eq!(
+            resolve_endpoint_meta("CH3.VPN.AIRDNS.ORG:1637", &servers, &presets, Some(&last)),
+            Some(("Switzerland".into(), Some("Zurich".into())))
+        );
+        assert_eq!(
+            resolve_endpoint_meta("nl3.vpn.airdns.org:51820", &servers, &presets, Some(&last)),
+            Some(("Bare Preset".into(), None))
+        );
+        assert_eq!(
+            resolve_endpoint_meta("10.20.30.40:47107", &servers, &presets, Some(&last)),
+            Some(("Custom Node".into(), Some("Home".into())))
+        );
+        assert_eq!(
+            resolve_endpoint_meta("9.9.9.9:1637", &servers, &presets, Some(&last)),
+            None
+        );
+    }
+
+    #[test]
+    fn is_ip_endpoint_distinguishes_literals_from_hostnames() {
+        assert!(is_ip_endpoint("185.156.175.66:1637"));
+        assert!(is_ip_endpoint("[2001:db8::1]:51820"));
+        assert!(is_ip_endpoint("10.0.0.1"));
+        assert!(!is_ip_endpoint("ch3.vpn.airdns.org:1637"));
+        assert!(!is_ip_endpoint(""));
+    }
+
+    #[test]
+    fn reconcile_live_stats_preserves_label_on_hostname_to_ip_resolution() {
+        let state = ClientState::default();
+        let gen0 = state.next_generation();
+        state.update(|rt| {
+            rt.state = "connected".into();
+            rt.endpoint = Some("ch3.vpn.airdns.org:1637".into());
+            rt.server_label = Some("Switzerland".into());
+            rt.location = Some("Zurich".into());
+            rt.public_ip = Some("1.2.3.4".into());
+        });
+
+        let resolved = PeerStats {
+            endpoint: Some("198.51.100.77:1637".into()),
+            handshake_epoch: Some(1_700_000_010),
+            rx_bytes: 50,
+            tx_bytes: 60,
+        };
+        let gen1 = reconcile_live_stats(&state, gen0, &resolved, &[], &[], None)
+            .expect("should update resolved endpoint");
+        assert_eq!(gen1, gen0 + 1);
+        let snap = state.snapshot();
+        assert_eq!(snap.endpoint.as_deref(), Some("198.51.100.77:1637"));
+        assert_eq!(snap.server_label.as_deref(), Some("Switzerland"));
+        assert_eq!(snap.location.as_deref(), Some("Zurich"));
+        assert!(snap.public_ip.is_none());
+    }
+
+    #[test]
+    fn reconcile_live_stats_ignores_stale_generation_and_in_flight_states() {
+        let state = ClientState::default();
+        let gen1 = state.next_generation();
+        let stats = PeerStats {
+            endpoint: Some("185.156.175.66:1637".into()),
+            handshake_epoch: Some(1_700_000_000),
+            rx_bytes: 10,
+            tx_bytes: 20,
+        };
+
+        assert!(reconcile_live_stats(&state, 0, &stats, &[], &[], None).is_none());
+
+        for inflight in ["connecting", "disconnecting"] {
+            state.update(|rt| rt.state = inflight.into());
+            assert!(reconcile_live_stats(&state, gen1, &stats, &[], &[], None).is_none());
+            assert_eq!(state.snapshot().state, inflight);
+        }
+    }
+
+    #[test]
+    fn reconcile_live_stats_adopts_from_error_and_replaces_unknown_ip_swap() {
+        let state = ClientState::default();
+        state.update(|rt| {
+            rt.state = "error".into();
+            rt.error = Some("previous failure".into());
+        });
+
+        let first = PeerStats {
+            endpoint: Some("198.51.100.10:1637".into()),
+            handshake_epoch: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        };
+        let gen1 = reconcile_live_stats(&state, 0, &first, &[], &[], None)
+            .expect("should adopt from error state");
+        let snap1 = state.snapshot();
+        assert_eq!(snap1.state, "connected");
+        assert!(snap1.error.is_none());
+        assert_eq!(snap1.server_label.as_deref(), Some("198.51.100.10:1637"));
+
+        let no_endpoint = PeerStats {
+            endpoint: None,
+            handshake_epoch: None,
+            rx_bytes: 1,
+            tx_bytes: 2,
+        };
+        assert!(reconcile_live_stats(&state, gen1, &no_endpoint, &[], &[], None).is_none());
+
+        let second = PeerStats {
+            endpoint: Some("198.51.100.20:51820".into()),
+            handshake_epoch: None,
+            rx_bytes: 3,
+            tx_bytes: 4,
+        };
+        let gen2 = reconcile_live_stats(&state, gen1, &second, &[], &[], None)
+            .expect("should update unknown IP swap");
+        assert_eq!(gen2, gen1 + 1);
+        let snap2 = state.snapshot();
+        assert_eq!(snap2.server_label.as_deref(), Some("198.51.100.20:51820"));
+        assert!(snap2.location.is_none());
+    }
+
+    #[test]
+    fn reconcile_tunnel_drop_transitions_connected_only_for_matching_generation() {
+        let state = ClientState::default();
+        let gen1 = state.next_generation();
+        state.update(|rt| {
+            rt.state = "connected".into();
+            rt.server_label = Some("Ain".into());
+            rt.public_ip = Some("185.156.175.66".into());
+            rt.connected_at = Some(Instant::now());
+            rt.connected_at_epoch = Some(1_700_000_000);
+        });
+
+        // Stale generation still updates kill_switch_active but does not drop state
+        assert!(reconcile_tunnel_drop(&state, 0, true).is_none());
+        assert_eq!(state.snapshot().state, "connected");
+        assert!(state.snapshot().kill_switch_active);
+
+        let (gen2, label) =
+            reconcile_tunnel_drop(&state, gen1, true).expect("matching gen should drop");
+        assert_eq!(gen2, gen1 + 1);
+        assert_eq!(label.as_deref(), Some("Ain"));
+        let snap = state.snapshot();
+        assert_eq!(snap.state, "disconnected");
+        assert!(snap.public_ip.is_none());
+        assert!(snap.kill_switch_active);
+
+        // Already disconnected is a no-op
+        assert!(reconcile_tunnel_drop(&state, gen2, false).is_none());
+        assert!(!state.snapshot().kill_switch_active);
+    }
+
+    #[test]
+    fn cached_servers_round_trips_and_records_timestamp() {
+        let state = ClientState::default();
+        let (initial, fetched) = state.cached_servers();
+        assert!(initial.is_empty());
+        assert!(fetched.is_none());
+
+        state.set_cached_servers(vec![Server {
+            public_name: "Ain".into(),
+            ..Default::default()
+        }]);
+        let (cached, fetched_after) = state.cached_servers();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].public_name, "Ain");
+        assert!(fetched_after.is_some());
+    }
+
+    #[test]
+    fn port_change_target_only_triggers_when_connected_and_port_differs() {
+        let state = ClientState::default();
+        assert!(port_change_target(&state, 51820).is_none());
+
+        state.update(|rt| {
+            rt.state = "connected".into();
+            rt.endpoint = Some("185.156.175.66:1637".into());
+            rt.server_label = Some("Ain".into());
+            rt.location = Some("Switzerland · Zurich".into());
+        });
+
+        assert!(port_change_target(&state, 1637).is_none());
+        assert_eq!(
+            port_change_target(&state, 51820),
+            Some((
+                "185.156.175.66:51820".into(),
+                "Ain".into(),
+                "Switzerland · Zurich".into()
+            ))
+        );
+
+        // Missing location suppresses reconnect target
+        state.update(|rt| rt.location = None);
+        assert!(port_change_target(&state, 47107).is_none());
+    }
+
+    #[test]
+    fn kill_switch_plan_covers_arm_disarm_and_noop_states() {
+        assert_eq!(kill_switch_plan(true, true, false), KillSwitchAction::Arm);
+        assert_eq!(kill_switch_plan(true, true, true), KillSwitchAction::Arm);
+        assert_eq!(kill_switch_plan(true, false, false), KillSwitchAction::Noop);
+        assert_eq!(kill_switch_plan(false, true, true), KillSwitchAction::Disarm);
+        assert_eq!(
+            kill_switch_plan(false, false, true),
+            KillSwitchAction::Disarm
+        );
+        assert_eq!(
+            kill_switch_plan(false, true, false),
+            KillSwitchAction::Noop
+        );
+        assert_eq!(
+            kill_switch_plan(false, false, false),
+            KillSwitchAction::Noop
+        );
+    }
+
+    #[test]
+    fn routing_change_plan_handles_reconnect_ks_lan_update_and_noop() {
+        let prev = config::RoutingConfig::default();
+        let state = ClientState::default();
+
+        // Unchanged config is always Noop
+        assert_eq!(
+            routing_change_plan(&prev, &prev, &state),
+            RoutingChangeAction::Noop
+        );
+
+        let lan_changed = config::RoutingConfig {
+            allow_lan: true,
+            ..Default::default()
+        };
+
+        // Disconnected without active kill switch -> Noop
+        assert_eq!(
+            routing_change_plan(&prev, &lan_changed, &state),
+            RoutingChangeAction::Noop
+        );
+
+        // Disconnected with active kill switch + allow_lan change -> UpdateKillSwitch
+        state.update(|rt| {
+            rt.kill_switch_active = true;
+            rt.endpoint = Some("185.156.175.66:1637".into());
+        });
+        assert_eq!(
+            routing_change_plan(&prev, &lan_changed, &state),
+            RoutingChangeAction::UpdateKillSwitch {
+                endpoint: Some("185.156.175.66:1637".into()),
+                allow_lan: true,
+            }
+        );
+
+        // Disconnected with active kill switch + non-LAN change -> Noop
+        let mtu_changed = config::RoutingConfig {
+            mtu_override: Some(1380),
+            ..Default::default()
+        };
+        assert_eq!(
+            routing_change_plan(&prev, &mtu_changed, &state),
+            RoutingChangeAction::Noop
+        );
+
+        // Connected -> Reconnect
+        state.update(|rt| {
+            rt.state = "connected".into();
+            rt.server_label = Some("Ain".into());
+            rt.location = Some("Switzerland · Zurich".into());
+        });
+        assert_eq!(
+            routing_change_plan(&prev, &mtu_changed, &state),
+            RoutingChangeAction::Reconnect {
+                endpoint: "185.156.175.66:1637".into(),
+                label: "Ain".into(),
+                region: "Switzerland · Zurich".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn apply_wg_credentials_validates_address_key_and_preshared_key_clearing() {
+        assert!(apply_wg_credentials(None, Some("priv".into()), None, "10.0.0.2".into()).is_err());
+        assert!(apply_wg_credentials(None, Some("priv".into()), None, "   ".into()).is_err());
+        assert!(apply_wg_credentials(None, None, None, "10.0.0.2/32".into()).is_err());
+
+        let created = apply_wg_credentials(
+            None,
+            Some("  priv-key  ".into()),
+            Some("  psk-key  ".into()),
+            " 10.0.0.2/32 ".into(),
+        )
+        .expect("valid profile");
+        assert_eq!(created.private_key, "priv-key");
+        assert_eq!(created.preshared_key.as_deref(), Some("psk-key"));
+        assert_eq!(created.address, "10.0.0.2/32");
+
+        // Omitting private_key and preshared_key preserves existing values
+        let kept = apply_wg_credentials(Some(created.clone()), None, None, "10.0.0.3/32".into())
+            .expect("preserve existing keys");
+        assert_eq!(kept.private_key, "priv-key");
+        assert_eq!(kept.preshared_key.as_deref(), Some("psk-key"));
+        assert_eq!(kept.address, "10.0.0.3/32");
+
+        // Passing blank preshared_key explicitly clears it
+        let cleared = apply_wg_credentials(
+            Some(created),
+            Some("   ".into()),
+            Some("   ".into()),
+            "10.0.0.4/32".into(),
+        )
+        .expect("clear psk");
+        assert_eq!(cleared.private_key, "priv-key");
+        assert!(cleared.preshared_key.is_none());
+    }
+
+    #[test]
+    fn service_action_flag_maps_valid_actions_and_rejects_unknown() {
+        assert_eq!(service_action_flag("install"), Ok(("--install", true)));
+        assert_eq!(service_action_flag("uninstall"), Ok(("--uninstall", false)));
+        assert_eq!(service_action_flag("start"), Ok(("--start", true)));
+        assert_eq!(service_action_flag("stop"), Ok(("--stop", false)));
+        assert_eq!(service_action_flag("restart"), Ok(("--restart", true)));
+        assert!(service_action_flag("reload").is_err());
+        assert!(service_action_flag("").is_err());
     }
 }

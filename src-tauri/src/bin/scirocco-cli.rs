@@ -421,6 +421,31 @@ fn set_kill_switch(
     .map(|_| ())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KillSwitchGuard {
+    needed: bool,
+    was_active: bool,
+    armed_here: bool,
+}
+
+impl KillSwitchGuard {
+    fn new(ks_enabled: bool, ks_was_active: bool) -> Self {
+        Self {
+            needed: ks_enabled || ks_was_active,
+            was_active: ks_was_active,
+            armed_here: false,
+        }
+    }
+
+    fn mark_armed(&mut self) {
+        self.armed_here = self.armed_here || !self.was_active;
+    }
+
+    fn should_disarm_on_rollback(&self) -> bool {
+        self.armed_here
+    }
+}
+
 fn connect_cmd(rest: &[String]) -> i32 {
     if rest.len() != 1 {
         eprintln!("connect requires a single target: <preset|country|host:port|--fastest>");
@@ -478,12 +503,10 @@ fn connect_cmd(rest: &[String]) -> i32 {
     let _ = config::save_last_target_default(Some(target.clone()));
 
     let alive = tunnel_is_up();
-    let ks_was_active = kill_switch_is_active();
-    let need_ks = ks_enabled || ks_was_active;
-    let mut ks_armed_here = false;
+    let mut ks = KillSwitchGuard::new(ks_enabled, kill_switch_is_active());
 
     if alive && same_template {
-        if need_ks {
+        if ks.needed {
             if let Err(err) = set_kill_switch(
                 true,
                 Some(resolved_endpoint.clone()),
@@ -493,7 +516,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
                 eprintln!("could not update kill switch: {err}");
                 return 1;
             }
-            ks_armed_here = !ks_was_active;
+            ks.mark_armed();
         }
 
         let pubkey = profile.public_key.as_deref().unwrap_or(AIRVPN_PUBLIC_KEY);
@@ -510,7 +533,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
         }
     }
 
-    if need_ks {
+    if ks.needed {
         if let Err(err) = set_kill_switch(
             true,
             Some(resolved_endpoint.clone()),
@@ -520,7 +543,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
             eprintln!("could not arm kill switch: {err}");
             return 1;
         }
-        ks_armed_here = ks_armed_here || !ks_was_active;
+        ks.mark_armed();
     }
 
     if alive {
@@ -529,7 +552,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
         })
         .and_then(|resp| resp.into_result())
         {
-            if ks_armed_here {
+            if ks.should_disarm_on_rollback() {
                 let _ = set_kill_switch(false, None, false, false);
             }
             eprintln!("could not remove existing tunnel: {err}");
@@ -542,7 +565,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
     })
     .and_then(|resp| resp.into_result())
     {
-        if ks_armed_here {
+        if ks.should_disarm_on_rollback() {
             let _ = set_kill_switch(false, None, false, false);
         }
         eprintln!("connect failed: {err}");
@@ -559,14 +582,14 @@ fn connect_cmd(rest: &[String]) -> i32 {
     }
 
     if !up {
-        if ks_armed_here {
+        if ks.should_disarm_on_rollback() {
             let _ = set_kill_switch(false, None, false, false);
         }
         eprintln!("tunnel did not come up; check WireGuard or the background service");
         return 1;
     }
 
-    if need_ks {
+    if ks.needed {
         if let Err(err) = set_kill_switch(
             true,
             Some(resolved_endpoint.clone()),
@@ -576,7 +599,7 @@ fn connect_cmd(rest: &[String]) -> i32 {
             let _ = service::call(&Request::Uninstall {
                 name: config::TUNNEL_NAME.to_string(),
             });
-            if ks_armed_here {
+            if ks.should_disarm_on_rollback() {
                 let _ = set_kill_switch(false, None, false, false);
             }
             eprintln!("could not permit tunnel traffic in kill switch: {err}");
@@ -675,22 +698,34 @@ fn run_service_flag(flag: &str) -> i32 {
     }
 }
 
+fn service_subcommand_flag(sub: Option<&str>) -> Option<&'static str> {
+    match sub {
+        Some("install") => Some("--install"),
+        Some("uninstall") => Some("--uninstall"),
+        Some("start") => Some("--start"),
+        Some("stop") => Some("--stop"),
+        Some("restart") => Some("--restart"),
+        _ => None,
+    }
+}
+
 fn service_cmd(rest: &[String]) -> i32 {
-    match rest.first().map(String::as_str) {
-        Some("install") => run_service_flag("--install"),
-        Some("uninstall") => run_service_flag("--uninstall"),
-        Some("start") => run_service_flag("--start"),
-        Some("stop") => run_service_flag("--stop"),
-        Some("restart") => run_service_flag("--restart"),
-        Some("status") => {
-            println!(
-                "{} is {}",
-                service::SERVICE_NAME,
-                if service::ping() { "running" } else { "not answering" }
-            );
-            0
-        }
-        _ => {
+    let sub = rest.first().map(String::as_str);
+    if sub == Some("status") {
+        println!(
+            "{} is {}",
+            service::SERVICE_NAME,
+            if service::ping() {
+                "running"
+            } else {
+                "not answering"
+            }
+        );
+        return 0;
+    }
+    match service_subcommand_flag(sub) {
+        Some(flag) => run_service_flag(flag),
+        None => {
             help();
             2
         }
@@ -1145,8 +1180,8 @@ mod tests {
     #[test]
     fn resolves_presets_by_id_or_label_with_configured_port() {
         let presets = scirocco_lib::model::presets();
-        let by_id = resolve_preset("ch", &presets, 443).expect("by id");
-        assert_eq!(by_id.endpoint, "ch3.vpn.airdns.org:443");
+        let by_id = resolve_preset("ch", &presets, 47107).expect("by id");
+        assert_eq!(by_id.endpoint, "ch3.vpn.airdns.org:47107");
         assert_eq!(by_id.label, "Switzerland");
 
         let by_label = resolve_preset("US East", &presets, 51820).expect("by label");
@@ -1176,8 +1211,8 @@ mod tests {
         assert_eq!(ch.endpoint, "2.2.2.2:1637");
         assert_eq!(ch.label, "Biham");
 
-        let by_name = resolve_from_servers("deneb", &servers, 443).expect("server name");
-        assert_eq!(by_name.endpoint, "4.4.4.4:443");
+        let by_name = resolve_from_servers("deneb", &servers, 47107).expect("server name");
+        assert_eq!(by_name.endpoint, "4.4.4.4:47107");
         assert_eq!(by_name.label, "Deneb");
 
         assert!(resolve_from_servers("zz", &servers, 1637).is_none());
@@ -1304,5 +1339,185 @@ mod tests {
         assert!(!is_gui_process_path(r"C:\Users\Otter\AppData\Local\Scirocco\bin\scirocco.exe"));
         assert!(!is_gui_process_path(r"C:\Users\Otter\AppData\Local\Scirocco\bin\Scirocco.exe"));
         assert!(!is_gui_process_path(""));
+    }
+
+    #[test]
+    fn parses_servers_short_flag_and_rejects_empty_values() {
+        assert_eq!(
+            parse_servers_args(&["--json".into(), "-c".into(), " us ".into()]).unwrap(),
+            ServersArgs {
+                country: Some("us".into()),
+                json: true,
+            }
+        );
+        assert!(parse_servers_args(&["--country=".into()]).is_err());
+        assert!(parse_servers_args(&["--country=   ".into()]).is_err());
+        assert!(parse_servers_args(&["-c".into(), "   ".into()]).is_err());
+    }
+
+    #[test]
+    fn parses_update_short_flag_and_rejects_multiple_paths() {
+        assert_eq!(
+            parse_update_args(&["-f".into(), "--check".into(), "setup.exe".into()]).unwrap(),
+            UpdateArgs {
+                check_only: true,
+                force: true,
+                local_path: Some(PathBuf::from("setup.exe")),
+            }
+        );
+        assert!(parse_update_args(&["a.exe".into(), "b.exe".into()]).is_err());
+    }
+
+    #[test]
+    fn filters_servers_by_country_name_case_insensitively() {
+        let servers = vec![
+            server("Ain", "ch", "Switzerland", "1.1.1.1", 10, "ok"),
+            server("Deneb", "de", "Germany", "2.2.2.2", 20, "ok"),
+        ];
+        let matched = filter_servers(&servers, Some(" switzerland "));
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].public_name, "Ain");
+        assert!(filter_servers(&servers, Some("Antarctica")).is_empty());
+    }
+
+    #[test]
+    fn resolves_explicit_endpoint_adopting_matching_preset_metadata() {
+        let presets = scirocco_lib::model::presets();
+        let matched = resolve_explicit_endpoint("CH3.VPN.AIRDNS.ORG:1637", &presets)
+            .expect("preset endpoint");
+        assert_eq!(matched.label, "Switzerland");
+        assert_eq!(matched.region, "Zurich");
+        assert!(resolve_explicit_endpoint("10.0.0.1:notaport", &presets).is_none());
+    }
+
+    #[test]
+    fn resolves_from_servers_by_country_name_and_unhealthy_fallback() {
+        let servers = vec![
+            server("BrokenHigh", "jp", "Japan", "1.1.1.1", 60, "down"),
+            server("BrokenLow", "jp", "Japan", "2.2.2.2", 15, "down"),
+            server("Healthy", "de", "Germany", "3.3.3.3", 25, "ok"),
+        ];
+
+        let jp = resolve_from_servers(" japan ", &servers, 51820).expect("fallback to unhealthy");
+        assert_eq!(jp.label, "BrokenLow");
+        assert_eq!(jp.endpoint, "2.2.2.2:51820");
+
+        let de = resolve_from_servers("Germany", &servers, 1637).expect("by country name");
+        assert_eq!(de.label, "Healthy");
+    }
+
+    #[test]
+    fn fastest_probe_candidates_picks_lowest_load_per_country_with_fallbacks() {
+        let servers = vec![
+            server("HighCH", "CH", "Switzerland", "1.1.1.1", 40, "ok"),
+            server("LowCH", "ch", "Switzerland", "2.2.2.2", 10, "ok"),
+            server("BlankIP", "nl", "Netherlands", "   ", 1, "ok"),
+            server("DownDE", "de", "Germany", "3.3.3.3", 5, "down"),
+            server("OkUS", "us", "United States", "4.4.4.4", 20, "ok"),
+        ];
+        let candidates = fastest_probe_candidates(&servers, 1637);
+        assert_eq!(candidates, vec!["2.2.2.2:1637", "4.4.4.4:1637"]);
+
+        // Falls back to unhealthy servers if no healthy server has an IP
+        let unhealthy_only = vec![
+            server("DownA", "de", "Germany", "3.3.3.3", 30, "down"),
+            server("DownB", "de", "Germany", "5.5.5.5", 12, "down"),
+        ];
+        assert_eq!(
+            fastest_probe_candidates(&unhealthy_only, 47107),
+            vec!["5.5.5.5:47107"]
+        );
+    }
+
+    #[test]
+    fn pick_fastest_server_tiebreaks_by_load_and_handles_empty_or_unhealthy_pools() {
+        let servers = vec![
+            server("Busy", "us", "United States", "1.1.1.1", 50, "ok"),
+            server("Idle", "ch", "Switzerland", "2.2.2.2", 10, "ok"),
+            server("DownFast", "de", "Germany", "3.3.3.3", 1, "down"),
+        ];
+        let rtts = HashMap::from([
+            ("1.1.1.1:1637".to_string(), 20),
+            ("2.2.2.2:1637".to_string(), 20),
+            ("3.3.3.3:1637".to_string(), 5),
+        ]);
+        let picked = pick_fastest_server(&servers, &rtts, 1637).expect("tiebreak");
+        assert_eq!(picked.public_name, "Idle");
+
+        let unhealthy = vec![server("DownOnly", "de", "Germany", "3.3.3.3", 10, "down")];
+        assert_eq!(
+            pick_fastest_server(&unhealthy, &rtts, 1637)
+                .expect("unhealthy fallback")
+                .public_name,
+            "DownOnly"
+        );
+        assert!(pick_fastest_server(&[], &rtts, 1637).is_none());
+    }
+
+    #[test]
+    fn parse_semver_handles_prerelease_two_part_and_fallback_comparison() {
+        assert_eq!(parse_semver("v1.2.3-rc.1"), Some((1, 2, 3)));
+        assert_eq!(parse_semver("V2.4+build.9"), Some((2, 4, 0)));
+        assert_eq!(parse_semver("not-a-version"), None);
+        assert!(is_newer_version("0.1.0", "custom-tag"));
+        assert!(!is_newer_version("custom-tag", "vcustom-tag"));
+    }
+
+    #[test]
+    fn pick_release_asset_falls_back_to_generic_exe_and_deb() {
+        let win_fallback = vec![GithubAsset {
+            name: "Scirocco_0.2.0-setup.exe".into(),
+            browser_download_url: "https://example.com/setup.exe".into(),
+        }];
+        assert_eq!(
+            pick_release_asset(&win_fallback, true).unwrap().name,
+            "Scirocco_0.2.0-setup.exe"
+        );
+
+        let linux_fallback = vec![GithubAsset {
+            name: "Scirocco_0.2.0_amd64.deb".into(),
+            browser_download_url: "https://example.com/app.deb".into(),
+        }];
+        assert_eq!(
+            pick_release_asset(&linux_fallback, false).unwrap().name,
+            "Scirocco_0.2.0_amd64.deb"
+        );
+        assert!(pick_release_asset(&linux_fallback, true).is_none());
+    }
+
+    #[test]
+    fn kill_switch_guard_only_disarms_on_rollback_when_armed_here() {
+        // Kill switch disabled and inactive: never needed, never disarms
+        let off = KillSwitchGuard::new(false, false);
+        assert!(!off.needed);
+        assert!(!off.should_disarm_on_rollback());
+
+        // Kill switch enabled, was inactive: armed here -> rollback must disarm
+        let mut newly_armed = KillSwitchGuard::new(true, false);
+        assert!(newly_armed.needed);
+        assert!(!newly_armed.should_disarm_on_rollback());
+        newly_armed.mark_armed();
+        assert!(newly_armed.should_disarm_on_rollback());
+
+        // Kill switch already active before connect: rollback must NOT disarm existing lock
+        let mut pre_existing = KillSwitchGuard::new(false, true);
+        assert!(pre_existing.needed);
+        pre_existing.mark_armed();
+        assert!(!pre_existing.should_disarm_on_rollback());
+    }
+
+    #[test]
+    fn service_subcommand_flag_maps_all_lifecycle_actions() {
+        assert_eq!(service_subcommand_flag(Some("install")), Some("--install"));
+        assert_eq!(
+            service_subcommand_flag(Some("uninstall")),
+            Some("--uninstall")
+        );
+        assert_eq!(service_subcommand_flag(Some("start")), Some("--start"));
+        assert_eq!(service_subcommand_flag(Some("stop")), Some("--stop"));
+        assert_eq!(service_subcommand_flag(Some("restart")), Some("--restart"));
+        assert_eq!(service_subcommand_flag(Some("status")), None);
+        assert_eq!(service_subcommand_flag(Some("bogus")), None);
+        assert_eq!(service_subcommand_flag(None), None);
     }
 }

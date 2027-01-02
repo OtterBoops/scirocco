@@ -353,7 +353,7 @@ mod tests {
             Some("ch")
         );
         assert_eq!(
-            resolve_country("de3.vpn.airdns.org:443", &servers).as_deref(),
+            resolve_country("de3.vpn.airdns.org:47107", &servers).as_deref(),
             Some("de")
         );
         assert_eq!(
@@ -450,7 +450,7 @@ mod tests {
                 connected_at_epoch: None,
                 stats: Some(&stats),
                 handshake_age_secs: None,
-                current_endpoint: "1.1.1.1:443",
+                current_endpoint: "1.1.1.1:47107",
             },
             &servers,
             &mut wd,
